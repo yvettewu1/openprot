@@ -119,6 +119,10 @@ impl I3cHciRegisters {
             .write(|w| unsafe { w.bits(value) });
     }
     #[inline]
+    pub fn intr_signal_enable(&self) -> u32 {
+        self.regs().hcicapability028().read().bits()
+    }
+    #[inline]
     pub fn write_intr_signal_enable(&self, value: u32) {
         self.regs()
             .hcicapability028()
@@ -762,8 +766,13 @@ impl I3cHciRegisters {
         (scu.scu300().read().bits(), scu.scu284().read().bits())
     }
 
-    pub(crate) fn aspeed_queue_pointers(&self) -> u32 {
+    /// Read command/response/TX FIFO pointers without consuming any entries.
+    pub fn aspeed_queue_pointers(&self) -> u32 {
         self.regs().i3ccontrol0d8().read().bits()
+    }
+    /// Read RX/IBI FIFO pointers without consuming any entries.
+    pub fn aspeed_rx_queue_pointers(&self) -> u32 {
+        self.regs().i3ccontrol0dc().read().bits()
     }
     pub(crate) fn write_aspeed_ibi_terminate_control(&self, value: u32) {
         self.regs()

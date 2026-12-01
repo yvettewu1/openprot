@@ -17,10 +17,25 @@ two-byte IBI (`ae 2b`). It checks both payloads and target completions. Six roun
 exercise DMA command-ring wraparound where DMA is selected. Target hardware
 executes DAA and standard CCCs; software drains their notifications.
 
-Waits are bounded polling iterations, not measured microseconds. CPU interrupts
-remain masked. All phases must succeed before `TEST_RESULT:PASS`; this loopback
+Waits are bounded polling iterations, not measured microseconds. Both HCI NVIC sources remain masked by default. All phases must succeed before `TEST_RESULT:PASS`; this loopback
 does not use the separate MCTP DMA diagnostic's ENEC response bypass.
 
 Protocol checks now use `I3cController` / `I3cTarget`. The shared lifecycle owns
 board setup, discovery state and cleanup; tests do not manage DAT entries or
 DMA rings. The selected transport, payloads and transfer ordering are retained.
+
+
+## Target IRQ variant
+
+Set `--//target/ast10x0/tests/peripherals/i3c_hci/loopback/pio:irq=true` on the
+same firmware label. The controller still uses polling. The target drains
+response/RX FIFOs in its ISR into 32 response slots and 1024 shared RX bytes.
+After discovery/ENEC, eight GETBCR commands run without application target
+polling. The test then checks all eight notifications in order and runs the
+existing six private write/read/IBI rounds. Expect `IRQ BURST PASS` before
+the round logs. The standalone FIFO-overflow diagnostic remains polling-only.
+
+The IRQ variant has not been built, executed or hardware-validated. It is
+intended to validate removal of the four-entry response FIFO service bottleneck.
+Faults cancel pending operations; masking/unregistration covers returned
+setup, exchange and cleanup failures.

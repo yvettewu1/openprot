@@ -9,6 +9,7 @@ use ast10x0_i3c_hci::IoMode;
 #[unsafe(no_mangle)]
 pub extern "C" fn test_main() -> ! {
     // SAFETY: standalone boot exclusively owns SCU, HCI ports and DMA storage.
-    let result = unsafe { bare_metal::i3c_mctp_target::run(IoMode::Pio) };
+    let result =
+        unsafe { bare_metal::i3c_mctp_target::run_with_irq(IoMode::Pio, cfg!(feature = "irq")) };
     bare_metal::i3c_mctp_target::finish(result, IoMode::Pio)
 }

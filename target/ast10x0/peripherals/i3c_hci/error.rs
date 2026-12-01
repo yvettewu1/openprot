@@ -13,6 +13,16 @@ pub enum I3cHciError {
     Busy,
     /// Bus addresses or command ownership are uncertain; recover before submission.
     RecoveryRequired,
+    /// PIO target recovery completed; every queued read/IBI and unread RX record
+    /// was cancelled. Discard application-side expectations before submitting
+    /// again. This is never a successful transfer completion.
+    TargetTransfersCancelled {
+        core_status: u32,
+        pio_status: u32,
+    },
+    /// Static target IRQ response/payload storage overflowed. Recovery has
+    /// cancelled pending operations and reset/resumed the hardware queues.
+    TargetIrqOverflow,
     Unsupported,
     NoSpace,
     Transfer(u8),

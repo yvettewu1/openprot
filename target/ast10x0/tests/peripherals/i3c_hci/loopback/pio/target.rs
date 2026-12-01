@@ -14,10 +14,11 @@ const IBI: [u8; 2] = [0xae, 0x2b];
 fn run() -> Result<()> {
     // SAFETY: standalone startup owns SCU, all HCI instances and I3C DMA.
     unsafe {
-        bare_metal::i3c_loopback::run(
+        bare_metal::i3c_loopback::run_with_target_irq(
             IoMode::Pio,
             IoMode::Pio,
             CommandDescriptor::V1,
+            cfg!(feature = "irq"),
             |core, peer_core, master, peer, pid| {
                 let mut peer_rx = [0u8; 64];
                 let device = bare_metal::i3c_loopback::discover_and_enable_ibi(
@@ -30,6 +31,36 @@ fn run() -> Result<()> {
                     POLLS,
                 )?;
 
+                if cfg!(feature = "irq") {
+                    // Keep the application consumer idle across eight CCCs:
+                    // only the ISR can prevent the four-entry FIFO overflowing.
+                    for _ in 0..8 {
+                        let mut bcr = [0u8; 1];
+                        let len = master
+                            .ccc_read(device, ast10x0_i3c_hci::I3C_CCC_GETBCR, &mut bcr)
+                            .map_err(|_| "IRQ burst GETBCR failed")?;
+                        if len != 1 || bcr[0] != device.bcr {
+                            return Err("IRQ burst BCR mismatch");
+                        }
+                    }
+                    for _ in 0..8 {
+                        let event =
+                            bare_metal::i3c_loopback::next_target_event(peer, &mut peer_rx, POLLS)?;
+                        if !matches!(event, TargetEvent::CccReceived { ccc: 0x8e, len: 0 }) {
+                            return Err("IRQ burst lost/reordered CCC notification");
+                        }
+                    }
+                    if peer
+                        .poll_event(&mut peer_rx)
+                        .map_err(|_| "IRQ burst completion failed")?
+                        .is_some()
+                    {
+                        return Err("IRQ burst duplicated notification");
+                    }
+                    bare_metal::info!(
+                        "IRQ BURST PASS: eight GETBCR notifications, no application polling"
+                    );
+                }
                 for round in 0..ROUNDS {
                     let written = [0x11, round, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
                     let expected = [0xaa, round, 0xcc, 0xdd, 0xee, 0x12, 0x34, 0x56];

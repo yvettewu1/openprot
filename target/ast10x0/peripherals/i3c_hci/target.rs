@@ -216,10 +216,39 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
         self
     }
 
-    /// Trace target TX descriptors and raw completion responses.
+    /// Drain target PIO responses/RX directly in the ISR into static storage.
+    ///
+    /// Register core.isr_ctx() first and keep NVIC masked until this succeeds.
+    /// ENTRIES/BYTES are application-selected queue capacities. poll_event and
+    /// next_event retain their usual events and copy bytes into the caller buffer.
+    /// Drain poll_event until None after each wake; buffered events need no new
+    /// hardware IRQ. Recovery also needs deferred progress while IRQs are masked.
+    /// Mask NVIC before shutdown/unregister. DMA and controller PIO are unchanged.
+    pub fn enable_pio_irq<const ENTRIES: usize, const BYTES: usize>(
+        &mut self,
+        storage: &'static super::irq::PioTargetIrqQueue<ENTRIES, BYTES>,
+    ) -> Result<()> {
+        self.require_enabled()?;
+        self.transport.pio_mut()?.enable_target_irq(storage)
+    }
+
+    /// Snapshot target setup and trace TX descriptors (plus DMA responses).
+    /// PIO receive/recovery records use with_pio_target_trace to avoid formatting
+    /// while servicing the small response FIFO.
     pub fn with_trace(mut self, trace: fn(core::fmt::Arguments<'_>)) -> Self {
         self.transport = self.transport.with_trace(trace);
         self.trace = Some(trace);
+        self.regs.trace_target_state(trace);
+        self
+    }
+
+    /// Record PIO receive/recovery diagnostics without formatting in the FIFO
+    /// service path. The callback must copy records only. DMA is unaffected.
+    #[must_use]
+    pub fn with_pio_target_trace(mut self, trace: fn(super::pio::PioTargetTrace)) -> Self {
+        if let Transport::Pio(pio) = &mut self.transport {
+            pio.set_target_trace(trace);
+        }
         self
     }
 
@@ -268,7 +297,14 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
          *
          * ASPEED_I3C_CTRL_INIT | INIT_SLV_MODE
          */
-        self.regs.aspeed_init(mode);
+        self.regs.aspeed_init(
+            mode,
+            if self.transport.is_dma() {
+                super::core::IoMode::Dma
+            } else {
+                super::core::IoMode::Pio
+            },
+        );
 
         let cap_ctrl = self.regs.aspeed_slave_cap_ctrl();
         self.regs.write_aspeed_slave_cap_ctrl(
@@ -282,9 +318,8 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
         // even though only completion/errors should signal a CPU interrupt.
         if !self.transport.is_dma() {
             self.regs.write_pio_intr_status_enable(u32::MAX);
-            // Threshold encoding zero means one DWORD. The controller defaults
-            // use half-FIFO thresholds, which strand short target CCC payloads.
-            //self.regs.write_pio_data_buffer_thld_ctrl(0);
+            // Keep Zephyr's data thresholds. Target RX drains the count in
+            // each response directly, including tails below RX_THLD.
             self.regs.write_pio_intr_signal_enable(TARGET_PIO_IRQS);
         } else {
             self.regs.write_pio_intr_signal_enable(0);
@@ -414,8 +449,12 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
             return Err(I3cHciError::Busy);
         }
 
-        if self.transport.is_dma() && !self.dma_ibi_queued {
-            return Err(I3cHciError::InvalidArgs);
+        if self.transport.is_dma() {
+            if !self.dma_ibi_queued {
+                return Err(I3cHciError::InvalidArgs);
+            }
+        } else {
+            self.transport.pio_mut()?.target_prepare_ibi()?;
         }
         let cap_ctrl = self.regs.aspeed_slave_cap_ctrl();
         if cap_ctrl & ASPEED_I3C_SLV_CAP_CTRL_IBI_REQ != 0 {
@@ -437,10 +476,10 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
         if self.transport.is_dma() {
             return self.poll_dma_event(rx);
         }
-        let Some(response) = self.transport.pio_mut()?.target_poll_response()? else {
+        let Some(response) = self.transport.pio_mut()?.target_poll_event(rx)? else {
             return Ok(None);
         };
-        self.finish_pio_event(response, rx).map(Some)
+        self.finish_pio_event(response).map(Some)
     }
 
     pub fn accept_controller_role_requests(&self, enable: bool) {
@@ -488,15 +527,11 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
         if self.transport.is_dma() {
             return self.wait_dma_event(rx);
         }
-        let response = self.transport.pio_mut()?.target_next_response()?;
-        self.finish_pio_event(response, rx)
+        let response = self.transport.pio_mut()?.target_next_event(rx)?;
+        self.finish_pio_event(response)
     }
 
-    fn finish_pio_event(
-        &mut self,
-        response: TargetResponse,
-        rx: &mut [u8],
-    ) -> Result<HciTargetEvent> {
+    fn finish_pio_event(&mut self, response: TargetResponse) -> Result<HciTargetEvent> {
         let event = if response.target_received {
             /*
              * Controller wrote to target. The response tells us how many
@@ -504,10 +539,8 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
              */
             let len = response.data_len;
 
-            self.transport
-                .pio_mut()?
-                .target_read_rx(rx, len)
-                .map(|_| Self::received_event(response.ccc, response.ccc_hdr, len))
+            // Both polling and IRQ delivery have already copied/drained RX.
+            Ok(Self::received_event(response.ccc, response.ccc_hdr, len))
         } else if response.ccc {
             // Hardware-serviced CCC reads have no RX FIFO bytes. Their TID
             // must not be mistaken for a queued private-read completion.
@@ -524,13 +557,12 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
         };
 
         /*
-         * The ISR masks PIO signaling after latching a status to avoid
-         * a level-triggered IRQ storm. Once normal context has drained the
-         * response/FIFO we can safely re-arm it, including a NoSpace result.
+         * Legacy latch-only IRQ delivery rearms after task-side consumption.
+         * The short-buffer error path rearms in target_poll_event after draining
+         * the full payload. Polling and target-drain IRQ delivery skip this;
+         * the latter keeps signaling enabled and recovery owns fault rearming.
          */
-        self.transport
-            .pio_mut()?
-            .enable_irq_signals(TARGET_PIO_IRQS);
+        self.transport.pio_mut()?.rearm_pio_irqs(TARGET_PIO_IRQS);
 
         event
     }

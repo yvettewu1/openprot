@@ -35,6 +35,9 @@ impl<'a, Y: FnMut(u32)> Transport<'a, Y> {
         {
             return self.reject_dma(ring, I3cHciError::InvalidArgs);
         }
+        if matches!(&self, Self::Pio(pio) if pio.has_target_irq()) {
+            return self.reject_dma(ring, I3cHciError::Busy);
+        }
         match self {
             Self::Pio(pio) => {
                 let mut ring = ring;
@@ -73,7 +76,10 @@ impl<'a, Y: FnMut(u32)> Transport<'a, Y> {
     /// Board lifecycle code masks global/NVIC signals before calling this.
     pub(crate) fn shutdown(&mut self) -> Result<()> {
         match self {
-            Self::Pio(_) => Ok(()),
+            Self::Pio(pio) => {
+                pio.stop_target_irq();
+                Ok(())
+            }
             Self::Dma { ring, .. } => ring.stop().map_err(I3cHciError::from),
         }
     }

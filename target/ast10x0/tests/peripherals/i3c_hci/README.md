@@ -31,9 +31,10 @@ to test actual bus traffic. Hardware protocol tests use `I3cController` and
 | --- | --- | --- | --- |
 | [`mctp/controller_pio`](mctp/controller_pio/README.md) | PIO | External AST2700 | IBI, read, echo write; polling or optional `:irq=true` ISR latch |
 | [`mctp/controller_dma`](mctp/controller_dma/README.md) | DMA | External AST2700 | IBI, read, echo write; polling with ENEC bypass |
-| [`mctp/target_dma`](mctp/target_dma/README.md) | External AST2700 | DMA | Receive write, IBI, read echo; polling |
-| [`mctp/target_pio`](mctp/target_pio/README.md) | External AST2700 | PIO | Receive write, IBI, read echo; polling |
-| `loopback/pio` | PIO | PIO | Polling on both ports |
+| [`mctp/target_dma`](mctp/target_dma/README.md) | External AST2700 | DMA | Receive write, IBI, read echo; polling or `:irq=true` target drain |
+| [`mctp/target_pio`](mctp/target_pio/README.md) | External AST2700 | PIO | Receive write, IBI, read echo; polling or `:irq=true` target drain |
+| [`loopback/pio`](loopback/pio/README.md) | PIO | PIO | Polling, or target `:irq=true` with eight-CCC burst |
+| [`loopback/pio_fifo_overflow`](loopback/pio_fifo_overflow/README.md) | PIO | PIO | Diagnostic: hold four CCC responses, then check the fifth for target suspension/internal error |
 | `loopback/dma_pio` | DMA | PIO | Polling on both ports |
 | `loopback/dma_dma` | DMA | DMA | Polling on both ports |
 | `loopback/dma_v2` | DMA, V2-capable hardware | DMA | Polling on both ports |
@@ -92,7 +93,7 @@ updating the test memory layout; per-test copies are not needed.
 `bare_metal/i3c_loopback.rs` owns dedicated-port selection, board reset/pin setup,
 NVIC masking, timing logs, target/controller initialization, transport attachment,
 discovery/ENEC setup, failure snapshots, shutdown and final result reporting for
-all four loopbacks.
+all loopbacks.
 The V2 capability gate runs before either DMA ring is started. The target is
 enabled before controller initialization and discovery.
 
@@ -130,11 +131,11 @@ requesting IBI, print/echo received bytes, and check IBI/read completion through
 `I3cTarget`. Pending request bytes are kept separately from the RX scratch
 buffer until queued, so intervening CCC events cannot corrupt the next echo. The PIO case uses no DMA ring. Returned exchange errors still
 attempt shutdown; the original failure takes precedence over a logged stop
-failure. Global signaling is disabled after session cleanup, with NVIC masked
-throughout. A failed DMA stop retains its memory reservation.
+failure. Global signaling is disabled after session cleanup; polling keeps
+NVIC masked throughout, and the target IRQ variant masks it before shutdown. A failed DMA stop retains its memory reservation.
 Shared runtime vectors dispatch the existing optional IRQ tests for ports 0-7.
 The optional IRQ path uses `register_i3c_hci_irq_handler`, session
-`with_irq_events`, and `dispatch_i3c_hci_irq`. The ISR latches/masks; the driver
+`with_irq_events`, and `dispatch_i3c_hci_irq`. The controller ISR latches/masks; the driver
 consumes responses and owns I/O W1C acknowledgement and signal rearming. Protocol
 tests do not take/clear the latch or rearm signal masks themselves.
 
@@ -145,12 +146,18 @@ setup does not enable CPU interrupt delivery. Polling reads live hardware state;
 no ISR is required. The loopbacks' `clear_hc_irq()` calls clear only core status
 with NVIC masked, not PIO/DMA completion or IBI events.
 
-Even with `:irq=true`, bare-metal transfers are driven by task-context polling;
-this is ISR-latch coverage, not a Pigweed sleeping/wakeup test. Targets currently
-use polling and do not require `I3cHciTarget::with_irq_events`. A future target IRQ
-test must register its context, subscribe, then unmask NVIC, and mask it again
-before shutdown. The combined PIO controller uses the existing optional ISR-latch path for the full exchange. The MCTP DMA
-ENEC diagnostic bypass remains in that test's protocol code.
+The combined PIO controller's optional IRQ path remains ISR-latch coverage.
+MCTP `target_pio` and `loopback/pio` now have their own `:irq=true` option:
+register the core context, call `I3cHciTarget::enable_pio_irq` with static
+`PioTargetIrqQueue<ENTRIES, BYTES>` storage, then unmask the board IRQ. This
+target-only ISR drains responses and RX immediately; normal context consumes
+buffered events and performs fault recovery. Mask NVIC before shutdown and
+unregister afterward. Storage exhaustion returns `TargetIrqOverflow` after
+cancelling/resetting/resuming; hardware faults retain `TargetTransfersCancelled`.
+
+All bare-metal variants still poll the generic event API; Pigweed sleeping/wakeup
+integration is not covered. Default polling, DMA and controller PIO behavior
+are retained. The MCTP DMA ENEC diagnostic bypass remains in its protocol code.
 
 DMA initialization attempts to stop a ring if startup fails after enabling it.
 Rejected consuming DMA attachments stop their incoming ring and any existing

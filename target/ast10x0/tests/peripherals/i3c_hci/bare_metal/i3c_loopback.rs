@@ -31,6 +31,24 @@ pub unsafe fn run(
     format: CommandDescriptor,
     test: impl FnOnce(&Core, &Core, &mut dyn I3cController, &mut dyn I3cTarget, u64) -> Result<()>,
 ) -> Result<()> {
+    unsafe { run_with_target_irq(controller_io, target_io, format, false, test) }
+}
+
+/// Opt-in PIO target response draining from the registered interrupt vector.
+/// Controller transport and the existing polling run() entry remain unchanged.
+///
+/// # Safety
+/// Same exclusive hardware ownership as run().
+pub unsafe fn run_with_target_irq(
+    controller_io: IoMode,
+    target_io: IoMode,
+    format: CommandDescriptor,
+    target_irq: bool,
+    test: impl FnOnce(&Core, &Core, &mut dyn I3cController, &mut dyn I3cTarget, u64) -> Result<()>,
+) -> Result<()> {
+    if target_irq && target_io != IoMode::Pio {
+        return Err("target IRQ draining requires PIO");
+    }
     let (controller_bus, controller_config) = super::i3c_setup::test_bus(true, controller_io)?;
     let (target_bus, target_config) = super::i3c_setup::test_bus(false, target_io)?;
     let identity = target_config
@@ -60,11 +78,15 @@ pub unsafe fn run(
         unsafe { Core::from_board_with_io(target_bus, target_io, no_yield as fn(u32)) }
             .map_err(|_| "target core creation failed")?;
     let mut diagnosed = false;
+    let mut irq_guard = None;
     let outcome = (|| -> Result<()> {
         peer_core
             .init_configured()
             .map_err(|_| "target core init failed")?;
         peer_core.trace_timing(|args| crate::info!("{}", args));
+        if target_irq {
+            irq_guard = Some(super::i3c_setup::TargetPioIrq::register(&peer_core)?);
+        }
         let peer_ring = if target_io == IoMode::Dma {
             let ring = Ring::init(&peer_core).map_err(|error| {
                 crate::error!("HCI{} target DMA init failed: {}", target_bus, error);
@@ -73,7 +95,9 @@ pub unsafe fn run(
             peer_core.enable_irq_signals();
             Some(ring)
         } else {
-            peer_core.disable_irq_signals();
+            if !target_irq {
+                peer_core.disable_irq_signals();
+            }
             None
         };
         let mut peer = Target::new(peer_core.regs(), no_yield as fn(u32))
@@ -140,7 +164,15 @@ pub unsafe fn run(
 
             let mut master =
                 Master::from_master(master).map_err(|_| "controller session setup failed")?;
-            let result = test(&core, &peer_core, &mut master, &mut peer, identity.pid);
+            let result = (|| {
+                if let Some(guard) = &irq_guard {
+                    guard.arm(&mut peer)?;
+                }
+                test(&core, &peer_core, &mut master, &mut peer, identity.pid)
+            })();
+            if let Some(guard) = &irq_guard {
+                guard.mask();
+            }
             if result.is_err() {
                 show_failure(&core, &peer_core, controller_io, target_io);
                 diagnosed = true;
@@ -157,6 +189,9 @@ pub unsafe fn run(
         if outcome.is_err() && !diagnosed {
             show_failure(&core, &peer_core, controller_io, target_io);
             diagnosed = true;
+        }
+        if let Some(guard) = &irq_guard {
+            guard.mask();
         }
         // This also covers target configuration or controller initialization errors
         // after the target transport was attached, before the test body was entered.
@@ -175,7 +210,8 @@ pub unsafe fn run(
         show_failure(&core, &peer_core, controller_io, target_io);
     }
     // No setup/cleanup error may leave either port delivering interrupts.
-    // NVIC has remained masked throughout. Masking signals does not stop DMA;
+    drop(irq_guard);
+    // Controller NVIC stays masked. Masking signals does not stop DMA;
     // explicit stop attempts above and in init/attachment handle that separately.
     core.disable_irq_signals();
     peer_core.disable_irq_signals();

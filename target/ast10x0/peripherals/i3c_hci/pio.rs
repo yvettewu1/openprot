@@ -8,8 +8,9 @@
 //! response and trailing RX in polling mode.
 
 use super::cmd::{HciCommand, HciCommandKind, HciResponse, HciTargetCommand};
+use super::constants;
 use super::error::{I3cHciError, Result};
-use super::irq::{IsrEvents, isr_events};
+use super::irq::{IsrEvents, PioTargetIrqQueue, TargetIrqHandle, isr_events};
 use super::master::{HciTransfer, HciTransferResult, validate_transfer};
 use super::registers::I3cHciRegisters;
 
@@ -110,14 +111,97 @@ struct IbiAssembly {
     discard: bool,
 }
 
+/// Non-destructive FIFO evidence sampled before queue reset. Pointer pairs are
+/// modulo counters, not unambiguous FIFO occupancy/full indicators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PioTargetFaultSnapshot {
+    pub hc_control: u32,
+    pub core_status: u32,
+    pub core_errors: u32,
+    pub pio_status: u32,
+    pub pio_errors: u32,
+    pub queue_ptr0: u32,
+    pub queue_ptr1: u32,
+    pub last_response: Option<u32>,
+}
+
+/// Non-destructive state sampled at a receive-path boundary. These reads do
+/// not pop a response/data FIFO or acknowledge interrupts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PioTargetFifoState {
+    pub hc_control: u32,
+    pub core_status: u32,
+    pub pio_status: u32,
+    pub queue_ptr0: u32,
+    pub queue_ptr1: u32,
+}
+
+/// Binary records for deferred diagnostics. Receiving/resetting never formats
+/// these records; the callback must only copy them into bounded storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PioTargetTrace {
+    Response {
+        raw: u32,
+        state: PioTargetFifoState,
+    },
+    RxDrained {
+        response: Option<u32>,
+        requested: usize,
+        copied: usize,
+        first_word: u32,
+        state: PioTargetFifoState,
+    },
+    /// A response discarded only after fault capture, immediately before reset.
+    /// It never completes an application request and authorizes no RX reads.
+    DiscardedResponse(u32),
+    Fault(PioTargetFaultSnapshot),
+    Resumed {
+        hc_control: u32,
+    },
+    RecoveryTimeout {
+        reset: u32,
+        hc_control: u32,
+    },
+}
+
+// Target recovery is advanced by poll_event, never by the ISR. Reset includes
+// CMD_QUEUE so queued IBI/read descriptors cannot survive after their TX bytes
+// have been discarded. Do not reset identity, the dynamic address, or DAT.
+const TARGET_QUEUE_RESET: u32 = constants::CMD_QUEUE_RST
+    | constants::RESP_QUEUE_RST
+    | constants::TX_FIFO_RST
+    | constants::RX_FIFO_RST
+    | constants::IBI_QUEUE_RST;
+
+#[derive(Clone, Copy)]
+enum TargetRecoveryPhase {
+    Reset,
+    Resume,
+}
+
+struct TargetRecovery {
+    phase: TargetRecoveryPhase,
+    polls_left: u32,
+    core_status: u32,
+    pio_status: u32,
+    core_signals: u32,
+    pio_signals: u32,
+    irq_overflow: bool,
+}
+
 pub struct I3cHciPio<'a, Y: FnMut(u32)> {
     regs: &'a I3cHciRegisters,
     ibi: Option<IbiAssembly>,
     ibi_faulted: bool,
     command_faulted: bool,
+    target_recovery: Option<TargetRecovery>,
+    target_ibi_queued: bool,
+    target_trace: Option<fn(PioTargetTrace)>,
+    last_target_response: Option<u32>,
     yield_us: Y,
     poll_budget: u32,
     irq_events: Option<&'static IsrEvents>,
+    target_irq: Option<TargetIrqHandle>,
     pending_irq_status: u32,
     trace: Option<fn(core::fmt::Arguments<'_>)>,
 }
@@ -130,9 +214,14 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
             ibi: None,
             ibi_faulted: false,
             command_faulted: false,
+            target_recovery: None,
+            target_ibi_queued: false,
+            target_trace: None,
+            last_target_response: None,
             yield_us,
             poll_budget: 10_000,
             irq_events: None,
+            target_irq: None,
             pending_irq_status: 0,
             trace: None,
         }
@@ -161,6 +250,28 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
     pub fn with_trace(mut self, trace: fn(core::fmt::Arguments<'_>)) -> Self {
         self.trace = Some(trace);
         self
+    }
+
+    /// Install a bounded binary recorder; never format/log or access this HCI
+    /// from the callback. Decode records after stopping the target session.
+    pub fn set_target_trace(&mut self, trace: fn(PioTargetTrace)) {
+        self.target_trace = Some(trace);
+    }
+
+    fn target_fifo_state(&self) -> PioTargetFifoState {
+        PioTargetFifoState {
+            hc_control: self.regs.hc_control(),
+            core_status: self.regs.intr_status(),
+            pio_status: self.regs.pio_intr_status(),
+            queue_ptr0: self.regs.aspeed_queue_pointers(),
+            queue_ptr1: self.regs.aspeed_rx_queue_pointers(),
+        }
+    }
+
+    fn record_target(&self, record: PioTargetTrace) {
+        if let Some(trace) = self.target_trace {
+            trace(record);
+        }
     }
 
     pub fn submit(&mut self, transfer: HciTransfer<'_>) -> Result<HciTransferResult> {
@@ -313,57 +424,392 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
         })
     }
 
+    pub(crate) fn enable_target_irq<const N: usize, const B: usize>(
+        &mut self,
+        storage: &'static PioTargetIrqQueue<N, B>,
+    ) -> Result<()> {
+        if self.target_irq.is_some() || self.target_recovery.is_some() || self.command_faulted {
+            return Err(I3cHciError::Busy);
+        }
+        let bus = self.regs.bus() as usize;
+        let handle = TargetIrqHandle::attach(bus, storage)?;
+        self.irq_events = isr_events(bus);
+        self.target_irq = Some(handle);
+        Ok(())
+    }
+
+    pub(crate) fn has_target_irq(&self) -> bool {
+        self.target_irq.is_some()
+    }
+
+    pub(crate) fn stop_target_irq(&mut self) {
+        // Drop masks PIO signaling before releasing the static storage claim.
+        self.target_irq = None;
+    }
+
+    /// One event with its RX bytes already copied, regardless of transport
+    /// delivery. An IRQ subscriber must never also pop the hardware FIFO.
+    pub(crate) fn target_poll_event(&mut self, rx: &mut [u8]) -> Result<Option<TargetResponse>> {
+        if self.target_irq.is_none() {
+            let Some(response) = self.target_poll_response()? else {
+                return Ok(None);
+            };
+            if response.target_received {
+                let result = self.target_read_rx(rx, response.data_len);
+                // Legacy latch-only IRQ delivery must rearm even on NoSpace,
+                // after the complete hardware payload has been drained.
+                if result.is_err() {
+                    self.rearm_pio_irqs(STAT_RESP_READY | STAT_ALL_ERRORS);
+                }
+                result?;
+            }
+            return Ok(Some(response));
+        }
+        if self.target_recovery.is_some() {
+            return self.progress_target_recovery();
+        }
+        self.require_command_ready()?;
+        if self.detect_target_fault()? {
+            return Ok(None);
+        }
+        let result = self
+            .target_irq
+            .as_ref()
+            .ok_or(I3cHciError::RecoveryRequired)?
+            .pop(rx);
+        let (response, fits) = match result {
+            Ok(Some(event)) => event,
+            Ok(None) => return Ok(None),
+            Err(I3cHciError::NoSpace | I3cHciError::Transfer(_)) => {
+                // An IRQ may have faulted after the initial fault check.
+                self.detect_target_fault()?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        self.last_target_response = Some(response.raw);
+        if !response.ccc && !response.target_received && response.tid == super::cmd::TID_TARGET_IBI
+        {
+            self.target_ibi_queued = false;
+        }
+        if !fits {
+            return Err(I3cHciError::NoSpace);
+        }
+        Ok(Some(response))
+    }
+
+    pub(crate) fn target_next_event(&mut self, rx: &mut [u8]) -> Result<TargetResponse> {
+        super::completion::poll(
+            self.poll_budget.saturating_add(1),
+            || {
+                let response = self.target_poll_event(rx)?;
+                if response.is_none() {
+                    (self.yield_us)(1);
+                }
+                Ok(response)
+            },
+            I3cHciError::Timeout,
+        )
+    }
+
     pub fn target_next_response(&mut self) -> Result<TargetResponse> {
-        self.wait_status(STAT_RESP_READY)?;
-        self.target_consume_response()
+        super::completion::poll(
+            self.poll_budget.saturating_add(1),
+            || {
+                let response = self.target_poll_response()?;
+                if response.is_none() {
+                    (self.yield_us)(1);
+                }
+                Ok(response)
+            },
+            I3cHciError::Timeout,
+        )
     }
 
     pub(crate) fn target_poll_response(&mut self) -> Result<Option<TargetResponse>> {
-        if !self.try_status(STAT_RESP_READY)? {
+        if self.target_irq.is_some() {
+            return Err(I3cHciError::Unsupported);
+        }
+        if self.target_recovery.is_some() {
+            return self.progress_target_recovery();
+        }
+        self.require_command_ready()?;
+        if self.detect_target_fault()? {
             return Ok(None);
         }
-        self.target_consume_response().map(Some)
+        if self.regs.pio_intr_status() & STAT_RESP_READY == 0 {
+            return Ok(None);
+        }
+        match self.target_consume_response() {
+            Ok(response) => {
+                if !response.ccc
+                    && !response.target_received
+                    && response.tid == super::cmd::TID_TARGET_IBI
+                {
+                    self.target_ibi_queued = false;
+                }
+                Ok(Some(response))
+            }
+            Err(error) => {
+                self.recover_target_error(error);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Check before queueing or raising IBI. Only poll_event advances recovery;
+    /// callers must observe its cancellation result before submitting more work.
+    pub(crate) fn target_prepare_command(&mut self) -> Result<()> {
+        if self.target_recovery.is_some() {
+            return Err(I3cHciError::Busy);
+        }
+        self.require_command_ready()?;
+        if self.detect_target_fault()? {
+            return Err(I3cHciError::Busy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn target_prepare_ibi(&mut self) -> Result<()> {
+        self.target_prepare_command()?;
+        if !self.target_ibi_queued {
+            return Err(I3cHciError::InvalidArgs);
+        }
+        Ok(())
+    }
+
+    fn target_core_status(&self) -> u32 {
+        let mask = constants::INTR_HC_INTERNAL_ERR;
+        match self.irq_events {
+            Some(events) => {
+                let (live, latched) = events.snapshot_core_status(mask, || self.regs.intr_status());
+                live | latched
+            }
+            None => self.regs.intr_status() & mask,
+        }
+    }
+
+    fn detect_target_fault(&mut self) -> Result<bool> {
+        let irq_fault = match &self.target_irq {
+            Some(handle) => handle.fault()?,
+            None => None,
+        };
+        let core_status = self.target_core_status();
+        let mut pio_status = self.event_status() & STAT_ALL_ERRORS;
+        if matches!(irq_fault, Some(I3cHciError::Transfer(_))) {
+            pio_status |= STAT_TRANSFER_ERR;
+        }
+        // RESUME is read as 1 when suspended, including when an ISR has already
+        // acknowledged the hardware's internal-error notification.
+        let halted = self.regs.hc_control() & constants::HC_CONTROL_RESUME != 0;
+        if core_status == 0 && pio_status == 0 && !halted && irq_fault.is_none() {
+            return Ok(false);
+        }
+        self.begin_target_recovery(
+            core_status,
+            pio_status,
+            irq_fault == Some(I3cHciError::NoSpace),
+        );
+        Ok(true)
+    }
+
+    fn recover_target_error(&mut self, error: I3cHciError) {
+        let pio_status = match error {
+            I3cHciError::TransferStatus(status) => status & STAT_ALL_ERRORS,
+            I3cHciError::Transfer(_) => STAT_TRANSFER_ERR,
+            _ => 0,
+        };
+        self.begin_target_recovery(self.target_core_status(), pio_status, false);
+    }
+
+    fn begin_target_recovery(&mut self, core_status: u32, pio_status: u32, irq_overflow: bool) {
+        if let Some(handle) = &self.target_irq {
+            // Pause the ISR and invalidate all buffered completions before
+            // resetting hardware. Never report cancelled records as success.
+            handle.reset(false);
+        }
+        self.command_faulted = true;
+        self.target_ibi_queued = false;
+        // Serialize policy capture/masking with the ISR. Saved subscriptions
+        // matter when the ISR has already masked level-triggered PIO signals.
+        let mask_signals = |saved| {
+            let core_signals = self.regs.intr_signal_enable();
+            let pio_signals = self.regs.pio_intr_signal_enable() | saved;
+            self.regs.write_intr_signal_enable(0);
+            self.regs.write_pio_intr_signal_enable(0);
+            (core_signals, pio_signals)
+        };
+        let (core_signals, pio_signals) = match self.irq_events {
+            Some(events) => events.quiesce_io_signals(mask_signals),
+            None => mask_signals(0),
+        };
+        let pio_status = pio_status | (self.event_status() & STAT_ALL_ERRORS);
+        // Read raw status and both FIFO pointer registers before any reset or
+        // acknowledgement destroys evidence. No FIFO port reads or formatting.
+        self.record_target(PioTargetTrace::Fault(PioTargetFaultSnapshot {
+            hc_control: self.regs.hc_control(),
+            core_status: self.regs.intr_status(),
+            core_errors: core_status,
+            pio_status: self.regs.pio_intr_status(),
+            pio_errors: pio_status,
+            queue_ptr0: self.regs.aspeed_queue_pointers(),
+            queue_ptr1: self.regs.aspeed_rx_queue_pointers(),
+            last_response: self.last_target_response,
+        }));
+        // All target payloads were copied into FIFOs, so reset cancels their
+        // hardware ownership without retaining references to caller buffers.
+        // Withdraw requests that must not run after their queued bytes are lost.
+        let requests = constants::ASPEED_I3C_SLV_CAP_CTRL_IBI_REQ
+            | constants::ASPEED_I3C_SLV_CAP_CTRL_HJ_REQ
+            | constants::ASPEED_I3C_SLV_CAP_CTRL_MR_REQ;
+        self.regs
+            .write_aspeed_slave_cap_ctrl(self.regs.aspeed_slave_cap_ctrl() & !requests);
+        if self.target_trace.is_some() {
+            // Queues are already condemned. Zephyr logs an orphan response on
+            // PIO error; retain up to one FIFO's worth for this diagnostic.
+            // Sample RESP_READY live before every destructive read. Never read
+            // RX data from these records or report their commands completed.
+            let depth = (self.regs.pio_queue_size() & 0xff).max(1);
+            for _ in 0..depth {
+                if self.regs.pio_intr_status() & STAT_RESP_READY == 0 {
+                    break;
+                }
+                self.record_target(PioTargetTrace::DiscardedResponse(
+                    self.regs.pio_response_queue_port(),
+                ));
+            }
+        }
+        self.regs.write_reset_control(TARGET_QUEUE_RESET);
+        self.target_recovery = Some(TargetRecovery {
+            phase: TargetRecoveryPhase::Reset,
+            polls_left: self.poll_budget.max(1),
+            core_status,
+            pio_status,
+            core_signals,
+            pio_signals,
+            irq_overflow,
+        });
+    }
+
+    /// One bounded step; no wait/yield here so IRQ-driven callers can defer it.
+    /// Interrupts stay masked and submissions stay faulted if either phase fails.
+    fn progress_target_recovery(&mut self) -> Result<Option<TargetResponse>> {
+        let mut recovery = self
+            .target_recovery
+            .take()
+            .ok_or(I3cHciError::RecoveryRequired)?;
+        let waiting = match recovery.phase {
+            TargetRecoveryPhase::Reset => self.regs.reset_control() & TARGET_QUEUE_RESET != 0,
+            TargetRecoveryPhase::Resume => {
+                self.regs.hc_control() & constants::HC_CONTROL_RESUME != 0
+            }
+        };
+        if waiting {
+            recovery.polls_left = recovery.polls_left.saturating_sub(1);
+            if recovery.polls_left == 0 {
+                self.record_target(PioTargetTrace::RecoveryTimeout {
+                    reset: self.regs.reset_control(),
+                    hc_control: self.regs.hc_control(),
+                });
+                return Err(I3cHciError::Timeout);
+            }
+            self.target_recovery = Some(recovery);
+            return Ok(None);
+        }
+        if matches!(recovery.phase, TargetRecoveryPhase::Reset) {
+            // Retire stale hardware/software faults *before* RESUME. Never
+            // acknowledge after resuming: that could erase the next transaction.
+            let ack_core = || {
+                let status = self.regs.intr_status() & constants::INTR_HC_INTERNAL_ERR;
+                self.regs.write_intr_status(status);
+                status
+            };
+            if let Some(events) = self.irq_events {
+                let _ = events.snapshot_core_status(constants::INTR_HC_INTERNAL_ERR, ack_core);
+                events.ack_io_status(u32::MAX, || {
+                    self.regs.write_pio_intr_status(STAT_ALL_ERRORS)
+                });
+            } else {
+                ack_core();
+                self.regs.write_pio_intr_status(STAT_ALL_ERRORS);
+            }
+            self.pending_irq_status = 0;
+            self.regs.write_hc_control(
+                (self.regs.hc_control() & !constants::HC_CONTROL_ABORT)
+                    | constants::HC_CONTROL_RESUME,
+            );
+            recovery.phase = TargetRecoveryPhase::Resume;
+            recovery.polls_left = self.poll_budget.max(1);
+            self.target_recovery = Some(recovery);
+            return Ok(None);
+        }
+        // Clearing the failure latch does not make cancelled operations succeed.
+        // Deliver exactly one cancellation result before accepting new commands.
+        self.command_faulted = false;
+        if let Some(handle) = &self.target_irq {
+            handle.reset(true);
+        }
+        self.regs.write_pio_intr_signal_enable(recovery.pio_signals);
+        self.regs.write_intr_signal_enable(recovery.core_signals);
+        self.last_target_response = None;
+        self.record_target(PioTargetTrace::Resumed {
+            hc_control: self.regs.hc_control(),
+        });
+        if recovery.irq_overflow {
+            Err(I3cHciError::TargetIrqOverflow)
+        } else {
+            Err(I3cHciError::TargetTransfersCancelled {
+                core_status: recovery.core_status,
+                pio_status: recovery.pio_status,
+            })
+        }
     }
 
     /// Caller has established RESP_READY; consume exactly one response.
     pub(crate) fn target_consume_response(&mut self) -> Result<TargetResponse> {
         let raw = self.regs.pio_response_queue_port();
         let response = TargetResponse::parse(raw);
-        // Log before validation: target errors otherwise disappear before the
-        // loopback can explain a short controller read or a halted target.
-        if let Some(trace) = self.trace {
-            trace(format_args!(
-                "TARGET HCI{} response={:08x} status={} tid={} received={} ccc={} len={} HC={:08x} PIO={:08x}",
-                self.regs.bus(),
+        self.last_target_response = Some(raw);
+        if self.target_trace.is_some() {
+            self.record_target(PioTargetTrace::Response {
                 raw,
-                response.status,
-                response.tid,
-                response.target_received,
-                response.ccc,
-                response.data_len,
-                self.regs.hc_control(),
-                self.regs.pio_intr_status(),
-            ));
+                state: self.target_fifo_state(),
+            });
         }
-
-        let status = self.event_status();
+        // Preserve live errors until recovery captures the raw FIFO state.
+        // Controller error handling retains its existing acknowledgement path.
+        let errors = self.event_status() & STAT_ALL_ERRORS;
         if !response.success() {
-            self.ack_errors(STAT_TRANSFER_ERR);
-            self.check_status_errors(status & !STAT_TRANSFER_ERR)?;
-            if let Some(trace) = self.trace {
-                self.regs
-                    .trace_transfer_state("target completion error", trace);
+            let other_errors = errors & !STAT_TRANSFER_ERR;
+            if other_errors != 0 {
+                return Err(I3cHciError::TransferStatus(other_errors));
             }
             return Err(I3cHciError::Transfer(response.status));
         }
-        self.check_status_errors(status)?;
+        if errors != 0 {
+            return Err(I3cHciError::TransferStatus(errors));
+        }
         Ok(response)
     }
 
     pub fn target_read_rx(&mut self, buf: &mut [u8], count: usize) -> Result<usize> {
+        if self.target_irq.is_some() {
+            return Err(I3cHciError::Unsupported);
+        }
         // A consumed response authorizes every word, including the tail.
         // Do not wait for RX_THLD; drain even when the output is too small.
-        drain_fifo(buf, count, || Ok(self.regs.pio_rx_data_port()))
+        let result = drain_fifo(buf, count, || Ok(self.regs.pio_rx_data_port()));
+        if self.target_trace.is_some() {
+            let copied = buf.len().min(count);
+            self.record_target(PioTargetTrace::RxDrained {
+                response: self.last_target_response,
+                requested: count,
+                copied,
+                first_word: word_from_bytes(&buf[..copied.min(4)]),
+                state: self.target_fifo_state(),
+            });
+        }
+        result
     }
 
     pub fn target_queue_read_data(&mut self, data: &[u8]) -> Result<()> {
@@ -564,7 +1010,7 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
         if command.data_len != data.len() {
             return Err(I3cHciError::InvalidArgs);
         }
-        self.check_errors()?;
+        self.target_prepare_command()?;
         if let Some(trace) = self.trace {
             trace(format_args!(
                 "TARGET HCI{} queue cmd={:08x} tid={} bytes={} payload={:02x?} HC={:08x} PIO={:08x}",
@@ -586,34 +1032,47 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
             self.regs
                 .trace_transfer_state("before target TX fill", trace);
         }
-        self.write_tx_data(data)?;
-        if let Some(trace) = self.trace {
-            self.regs
-                .trace_transfer_state("after target TX fill", trace);
-        }
+        let result = (|| {
+            self.write_tx_data(data)?;
+            if let Some(trace) = self.trace {
+                self.regs
+                    .trace_transfer_state("after target TX fill", trace);
+            }
 
-        self.wait_status(STAT_CMD_QUEUE_READY)?;
+            self.wait_status(STAT_CMD_QUEUE_READY)?;
 
-        /*
-         * Target command descriptors are one word.
-         */
-        self.regs.write_pio_command_queue_port(command.word);
-        // Publish the queued target transfer before the other local HCI is
-        // allowed to initiate its controller read.
-        unsafe {
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-        }
-        if let Some(trace) = self.trace {
-            trace(format_args!(
-                "TARGET HCI{} queued HC={:08x} PIO={:08x}",
-                self.regs.bus(),
-                self.regs.hc_control(),
-                self.regs.pio_intr_status()
-            ));
-            self.regs
-                .trace_transfer_state("after target command", trace);
-        }
+            /*
+             * Target command descriptors are one word.
+             */
+            self.regs.write_pio_command_queue_port(command.word);
+            // Publish the queued target transfer before the other local HCI is
+            // allowed to initiate its controller read.
+            #[cfg(target_arch = "arm")]
+            unsafe {
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            }
+            if let Some(trace) = self.trace {
+                trace(format_args!(
+                    "TARGET HCI{} queued HC={:08x} PIO={:08x}",
+                    self.regs.bus(),
+                    self.regs.hc_control(),
+                    self.regs.pio_intr_status()
+                ));
+                self.regs
+                    .trace_transfer_state("after target command", trace);
+            }
 
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // Includes a timeout after a partial TX fill: those bytes cannot
+            // be reused for a later command without cancelling/resetting.
+            self.recover_target_error(error);
+            return Err(error);
+        }
+        if command.tid == super::cmd::TID_TARGET_IBI {
+            self.target_ibi_queued = true;
+        }
         Ok(())
     }
 
@@ -809,7 +1268,9 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
     }
 
     pub(crate) fn rearm_pio_irqs(&self, mask: u32) {
-        if self.irq_events.is_some() {
+        // Target drain IRQs remain enabled until a fault, whose recovery owns
+        // rearming. Application delivery must not unmask a newly faulted ISR.
+        if self.irq_events.is_some() && self.target_irq.is_none() {
             self.enable_irq_signals(mask);
         }
     }

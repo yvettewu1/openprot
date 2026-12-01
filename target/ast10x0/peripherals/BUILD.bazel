@@ -168,6 +168,14 @@ rust_test(
     ],
 )
 
+# The four-entry PIO response FIFO must be serviced between back-to-back CCCs.
+# Executable rustc_flags do not optimize separately compiled driver libraries.
+# Keep explicit dbg/opt builds under the toolchain's normal optimization policy.
+config_setting(
+    name = "i3c_hci_fastbuild",
+    values = {"compilation_mode": "fastbuild"},
+)
+
 rust_library(
     name = "i3c_hci",
     srcs = [
@@ -199,6 +207,10 @@ rust_library(
     crate_name = "ast10x0_i3c_hci",
     crate_root = "i3c_hci_crate.rs",
     edition = "2024",
+    rustc_flags = select({
+        ":i3c_hci_fastbuild": ["-Copt-level=s"],
+        "//conditions:default": [],
+    }),
     target_compatible_with = TARGET_COMPATIBLE_WITH,
     deps = [
         "@ast1080_pac",

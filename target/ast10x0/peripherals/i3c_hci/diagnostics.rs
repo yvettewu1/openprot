@@ -6,7 +6,148 @@ use super::error::DmaError;
 use super::registers::I3cHciRegisters;
 use core::ptr::read_volatile;
 
+impl super::pio::PioTargetTrace {
+    /// Format a previously captured binary record after FIFO service has stopped.
+    /// No register reads here: fault evidence must describe the pre-reset state.
+    pub fn trace(&self, bus: u8, output: fn(core::fmt::Arguments<'_>)) {
+        use super::pio::{PioTargetTrace, TargetResponse};
+        match *self {
+            PioTargetTrace::Response { raw, state } => {
+                let r = TargetResponse::parse(raw);
+                output(format_args!(
+                    "HCI{} PIO response={:08x} status={} tid={} received={} ccc={} hdr={:02x} len={}",
+                    bus, raw, r.status, r.tid, r.target_received, r.ccc, r.ccc_hdr, r.data_len
+                ));
+                state.trace(bus, "RESPONSE_POP", output);
+            }
+            PioTargetTrace::RxDrained {
+                response,
+                requested,
+                copied,
+                first_word,
+                state,
+            } => {
+                let head_len = copied.min(4);
+                let head = first_word.to_le_bytes();
+                output(format_args!(
+                    "HCI{} PIO RX_DRAIN: response={:08x?} requested={} copied={} first_bytes={:02x?}",
+                    bus,
+                    response,
+                    requested,
+                    copied,
+                    &head[..head_len]
+                ));
+                state.trace(bus, "RX_DRAIN", output);
+            }
+            PioTargetTrace::DiscardedResponse(raw) => {
+                let r = TargetResponse::parse(raw);
+                output(format_args!(
+                    "HCI{} PIO CANCELLED_RESPONSE: raw={:08x} status={} received={} ccc={} hdr={:02x} len={}",
+                    bus, raw, r.status, r.target_received, r.ccc, r.ccc_hdr, r.data_len
+                ));
+            }
+            PioTargetTrace::Fault(s) => {
+                output(format_args!(
+                    "HCI{} PIO PRE-RESET: HC={:08x} CORE_RAW={:08x} CORE_ERRORS={:08x} PIO_RAW={:08x} PIO_ERRORS={:08x} LAST_RESP={:08x?}",
+                    bus,
+                    s.hc_control,
+                    s.core_status,
+                    s.core_errors,
+                    s.pio_status,
+                    s.pio_errors,
+                    s.last_response
+                ));
+                output(format_args!(
+                    "HCI{} PIO PRE-RESET: PTR0={:08x} CMD W/R={}/{} RESP W/R={}/{} TX W/R={}/{}",
+                    bus,
+                    s.queue_ptr0,
+                    s.queue_ptr0 & 3,
+                    (s.queue_ptr0 >> 2) & 3,
+                    (s.queue_ptr0 >> 4) & 3,
+                    (s.queue_ptr0 >> 6) & 3,
+                    (s.queue_ptr0 >> 12) & 0x1f,
+                    (s.queue_ptr0 >> 20) & 0x1f
+                ));
+                output(format_args!(
+                    "HCI{} PIO PRE-RESET: PTR1={:08x} RX W/R={}/{} IBI_DATA W/R={}/{}",
+                    bus,
+                    s.queue_ptr1,
+                    s.queue_ptr1 & 0x1f,
+                    (s.queue_ptr1 >> 8) & 0x1f,
+                    (s.queue_ptr1 >> 16) & 0x1f,
+                    (s.queue_ptr1 >> 24) & 0x1f
+                ));
+            }
+            PioTargetTrace::Resumed { hc_control } => output(format_args!(
+                "HCI{} target PIO resumed: HC={:08x}; pending transfers cancelled",
+                bus, hc_control
+            )),
+            PioTargetTrace::RecoveryTimeout { reset, hc_control } => output(format_args!(
+                "HCI{} target PIO recovery timeout: RESET={:08x} HC={:08x}; reinitialize required",
+                bus, reset, hc_control
+            )),
+        }
+    }
+}
+
+impl super::pio::PioTargetFifoState {
+    fn trace(&self, bus: u8, stage: &str, output: fn(core::fmt::Arguments<'_>)) {
+        output(format_args!(
+            "HCI{} PIO {}: HC={:08x} CORE={:08x} PIO={:08x} PTR0={:08x} PTR1={:08x} RESP W/R={}/{} RX W/R={}/{}",
+            bus,
+            stage,
+            self.hc_control,
+            self.core_status,
+            self.pio_status,
+            self.queue_ptr0,
+            self.queue_ptr1,
+            (self.queue_ptr0 >> 4) & 3,
+            (self.queue_ptr0 >> 6) & 3,
+            self.queue_ptr1 & 0x1f,
+            (self.queue_ptr1 >> 8) & 0x1f
+        ));
+    }
+}
+
 impl I3cHciRegisters {
+    /// Target setup snapshot for opt-in tracing. These are non-destructive
+    /// status/configuration reads; never consume a response or data FIFO.
+    pub(crate) fn trace_target_state(&self, trace: fn(core::fmt::Arguments<'_>)) {
+        let hc_control = self.hc_control();
+        trace(format_args!(
+            "HCI{} target setup: HC={:08x} PIO_MODE={} CTRL={:08x} ASPEED={:08x} TARGET={:08x}",
+            self.bus(),
+            hc_control,
+            hc_control & super::constants::HC_CONTROL_PIO_MODE != 0,
+            self.aspeed_ctrl(),
+            self.aspeed_status(),
+            self.aspeed_slave_status1()
+        ));
+        trace(format_args!(
+            "HCI{} target PIO: STATUS={:08x} STATUS_EN={:08x} SIGNAL_EN={:08x} QUEUE_THLD={:08x} DATA_THLD={:08x}",
+            self.bus(),
+            self.pio_intr_status(),
+            self.pio_intr_status_enable(),
+            self.pio_intr_signal_enable(),
+            self.pio_queue_thld_ctrl(),
+            self.pio_data_buffer_thld_ctrl()
+        ));
+        trace(format_args!(
+            "HCI{} target IRQ: HC_INTR={:08x} SUMMARY={:08x} PRESENT={:08x} CAP_CTRL={:08x}",
+            self.bus(),
+            self.intr_status(),
+            self.aspeed_intr_summary(),
+            self.present_state(),
+            self.aspeed_slave_cap_ctrl()
+        ));
+        trace(format_args!(
+            "HCI{} target queues: SIZE={:08x} PTR0={:08x}",
+            self.bus(),
+            self.pio_queue_size(),
+            self.aspeed_queue_pointers()
+        ));
+    }
+
     /// Non-destructive snapshots; never read FIFO ports for diagnostics.
     pub fn trace_transfer_state(&self, stage: &str, trace: fn(core::fmt::Arguments<'_>)) {
         let queue = self.aspeed_queue_pointers();

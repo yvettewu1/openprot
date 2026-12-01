@@ -57,8 +57,8 @@ pub use dct::{DCT_V1_ENTRY_SIZE, DCT_V1_ENTRY_WORDS, DctEntryV1, read_dct_entry_
 pub use dma::{DmaIbiEvent, RhsInfo, Ring, init_rhs, parse_rhs_control, rhs_info};
 pub use error::{DmaError, I3cHciError, Result};
 pub use irq::{
-    IsrCtx, IsrEvents, dispatch_i3c_hci_irq, isr_events, register_i3c_hci_irq_handler,
-    unregister_i3c_hci_irq_handler,
+    IsrCtx, IsrEvents, PioTargetIrqQueue, dispatch_i3c_hci_irq, isr_events,
+    register_i3c_hci_irq_handler, unregister_i3c_hci_irq_handler,
 };
 pub use master::Controller;
 pub use master::{
@@ -66,7 +66,10 @@ pub use master::{
     I3C_BROADCAST_ADDR, I3C_HOT_JOIN_ADDR, I3cHciMaster, dynamic_address_payload,
     validate_transfer,
 };
-pub use pio::{I3cHciPio, PioTransferPairResult, TargetResponse, bytes_from_word, word_from_bytes};
+pub use pio::{
+    I3cHciPio, PioTargetFaultSnapshot, PioTargetFifoState, PioTargetTrace, PioTransferPairResult,
+    TargetResponse, bytes_from_word, word_from_bytes,
+};
 pub use registers::I3cHciRegisters;
 pub use target::{
     HciTargetCcc, HciTargetConfig, HciTargetEvent, I3cHciTarget, classify_target_ccc,

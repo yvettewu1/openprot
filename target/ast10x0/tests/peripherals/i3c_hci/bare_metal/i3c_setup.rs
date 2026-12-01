@@ -387,3 +387,62 @@ pub fn show_loopback_failure(regs: &ast10x0_i3c_hci::I3cHciRegisters, io: ast10x
         ),
     }
 }
+
+// Test-owned queue sizing, independent of DMA payload buffers. These images
+// run one target at a time; the driver rejects a second claim of this storage.
+static TARGET_PIO_IRQ_QUEUE: ast10x0_i3c_hci::PioTargetIrqQueue<32, 1024> =
+    ast10x0_i3c_hci::PioTargetIrqQueue::new();
+
+/// Board-vector ownership for the opt-in standalone PIO target IRQ tests.
+/// Construct before the target session; mask before its explicit shutdown.
+pub(crate) struct TargetPioIrq {
+    bus: u8,
+}
+impl TargetPioIrq {
+    pub(crate) fn register<Y: FnMut(u32)>(
+        core: &ast10x0_i3c_hci::I3cHciCore<Y>,
+    ) -> Result<Self, &'static str> {
+        if core.selected_io() != Some(ast10x0_i3c_hci::IoMode::Pio) {
+            return Err("target IRQ draining requires PIO");
+        }
+        let bus = core.regs().bus();
+        cortex_m::peripheral::NVIC::mask(bus_interrupt(bus));
+        let ctx = core.isr_ctx().map_err(|_| "target ISR context failed")?;
+        if !ast10x0_i3c_hci::register_i3c_hci_irq_handler(bus as usize, ctx) {
+            return Err("target ISR slot already occupied");
+        }
+        core.enable_irq_signals();
+        Ok(Self { bus })
+    }
+
+    pub(crate) fn arm<Y: FnMut(u32)>(
+        &self,
+        target: &mut ast10x0_i3c_hci::I3cHciTarget<'_, Y>,
+    ) -> Result<(), &'static str> {
+        target
+            .enable_pio_irq(&TARGET_PIO_IRQ_QUEUE)
+            .map_err(|_| "target IRQ storage attachment failed")?;
+        cortex_m::peripheral::NVIC::unpend(bus_interrupt(self.bus));
+        // SAFETY: standalone vectors dispatch this registered bus; the target
+        // ISR uses static storage and never borrows the application session.
+        unsafe {
+            cortex_m::peripheral::NVIC::unmask(bus_interrupt(self.bus));
+        }
+        crate::info!(
+            "HCI{} PIO target IRQ drain enabled: 32 responses, 1024 RX bytes",
+            self.bus
+        );
+        Ok(())
+    }
+
+    pub(crate) fn mask(&self) {
+        cortex_m::peripheral::NVIC::mask(bus_interrupt(self.bus));
+    }
+}
+impl Drop for TargetPioIrq {
+    fn drop(&mut self) {
+        self.mask();
+        ast10x0_i3c_hci::unregister_i3c_hci_irq_handler(self.bus as usize);
+        cortex_m::peripheral::NVIC::unpend(bus_interrupt(self.bus));
+    }
+}

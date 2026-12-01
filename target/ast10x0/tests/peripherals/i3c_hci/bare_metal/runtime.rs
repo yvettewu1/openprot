@@ -128,6 +128,18 @@ pub fn write_all(buf: &[u8]) {
     }
 }
 
+/// Read at most one byte without waiting. Standalone tests own this console;
+/// the loader supplies the same UART pin/baud setup used by write_all().
+pub(crate) fn try_read_byte() -> Option<u8> {
+    // SAFETY: no ISR or concurrent runtime accesses the standalone test UART.
+    let uart = unsafe { &*ast1080_pac::Uart5::ptr() };
+    if !uart.uartlsr().read().dr().bit() {
+        return None;
+    }
+    uart.uartlcr().modify(|_, w| w.dlab().clear_bit());
+    Some(uart.uartrbr().read().bits() as u8)
+}
+
 struct Console;
 impl Write for Console {
     fn write_str(&mut self, text: &str) -> fmt::Result {

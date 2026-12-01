@@ -4,9 +4,21 @@
 //! All PAC access stays in registers.rs.
 use super::{
     constants,
+    core::IoMode,
     registers::I3cHciRegisters,
     types::{InitMode, TargetRole},
 };
+/// Keep the bit-14 comparison confined to PIO targets. DMA and PIO controllers
+/// retain their working control word. Select before BUS_ENABLE and on re-enable.
+pub(crate) const fn init_control(mode: InitMode, io: IoMode) -> u32 {
+    let control = constants::ASPEED_I3C_CTRL_INIT | mode as u32;
+    if matches!(io, IoMode::Pio) && matches!(mode, InitMode::Secondary | InitMode::Target) {
+        control & !constants::ASPEED_I3C_CTRL_CLOCK_STALL
+    } else {
+        control
+    }
+}
+
 impl I3cHciRegisters {
     /// Apply a fully validated image while BUS_ENABLE is clear. DMA/IBI queues
     /// are not touched. Registers and bank offsets follow ASPEED Zephyr.
@@ -39,8 +51,8 @@ impl I3cHciRegisters {
     }
 
     #[inline]
-    pub fn aspeed_init(&self, mode: InitMode) {
-        self.write_aspeed_ctrl(constants::ASPEED_I3C_CTRL_INIT | mode as u32);
+    pub fn aspeed_init(&self, mode: InitMode, io: IoMode) {
+        self.write_aspeed_ctrl(init_control(mode, io));
     }
 
     #[inline]
@@ -246,6 +258,18 @@ impl PhyTiming {
 mod timing_tests {
     use super::super::config::{SclPeriods, TimingConfig};
     use super::*;
+
+    #[test]
+    fn clock_stall_comparison_is_limited_to_pio_targets() {
+        for (role, pio, dma) in [
+            (InitMode::Primary, 0x4010, 0x4010),
+            (InitMode::Secondary, 0x0011, 0x4011),
+            (InitMode::Target, 0x0012, 0x4012),
+        ] {
+            assert_eq!(init_control(role, IoMode::Pio), pio);
+            assert_eq!(init_control(role, IoMode::Dma), dma);
+        }
+    }
 
     #[test]
     fn pure_bus_uses_requested_rate_at_two_input_clocks() {

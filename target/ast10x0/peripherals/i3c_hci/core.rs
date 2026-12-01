@@ -260,7 +260,7 @@ impl<Y: FnMut(u32)> I3cHciCore<Y> {
         self.select_cmd_ops()?;
         self.select_io_ops()?;
         if let Some(mode) = mode {
-            self.regs.aspeed_init(mode);
+            self.regs.aspeed_init(mode, self.config.io_mode);
 
             if let Some(address) = primary_addr {
                 // ASPEED Zephyr vendor init and program_master_addr precede BUS_ENABLE.

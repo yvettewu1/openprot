@@ -90,6 +90,9 @@ pub enum TargetEvent {
 /// Queueing copies data into the driver/hardware; callers can reuse buffers
 /// after return. Queue read data and IBI separately so applications control
 /// ordering. start_ibi returns after requesting transmission, not completion.
+/// If a PIO queue/start call detects a fault, it starts recovery and rejects
+/// submission. Continue poll_event in deferred context to finish recovery and
+/// receive cancellation; do not wait only for an IRQ while signaling is masked.
 pub trait I3cTarget {
     fn address(&self) -> Option<u8>;
     /// Current hardware SIR state established by ENEC/DISEC.
@@ -97,5 +100,10 @@ pub trait I3cTarget {
     fn queue_read(&mut self, data: &[u8]) -> Result<()>;
     fn queue_ibi(&mut self, payload: &[u8]) -> Result<()>;
     fn start_ibi(&mut self) -> Result<()>;
+    /// PIO faults cancel all queued reads/IBIs and unread RX records. Keep
+    /// polling through None while reset/resume progresses; TargetTransfersCancelled
+    /// reports completed recovery once (TargetIrqOverflow for static IRQ storage
+    /// exhaustion). Discard pending application expectations
+    /// before requeueing. A recovery timeout requires session reinitialization.
     fn poll_event(&mut self, data: &mut [u8]) -> Result<Option<TargetEvent>>;
 }
