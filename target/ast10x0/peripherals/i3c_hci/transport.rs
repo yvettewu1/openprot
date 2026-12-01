@@ -49,6 +49,9 @@ impl<'a, Y: FnMut(u32)> Transport<'a, Y> {
                 }
                 // Cached PIO status bits have different meanings in DMA mode.
                 // Carry the subscription, not those old transport-specific bits.
+                if let Err(error) = ring.set_completion_mode(pio.completion_mode()) {
+                    return Self::Pio(pio).reject_dma(ring, error);
+                }
                 let (yield_us, budget) = pio.into_wait_context();
                 ring.set_poll_budget(budget);
                 Ok(Self::Dma {
@@ -154,6 +157,32 @@ impl<'a, Y: FnMut(u32)> Transport<'a, Y> {
             },
         }
     }
+    pub(crate) fn set_completion_mode(
+        &mut self,
+        mode: super::completion::CompletionMode,
+    ) -> Result<()> {
+        match self {
+            Self::Pio(pio) => pio.set_completion_mode(mode),
+            Self::Dma { ring, .. } => ring.set_completion_mode(mode),
+        }
+    }
+    pub(crate) fn completion_mode(&self) -> super::completion::CompletionMode {
+        match self {
+            Self::Pio(pio) => pio.completion_mode(),
+            Self::Dma { ring, .. } => ring.completion_mode(),
+        }
+    }
+
+    pub(crate) fn on_poll_pending(&mut self) {
+        if !self.completion_mode().is_polling() {
+            return;
+        }
+        match self {
+            Self::Pio(pio) => pio.poll_yield(),
+            Self::Dma { yield_us, .. } => yield_us(1),
+        }
+    }
+
     pub(crate) fn submit_raw(&mut self, transfer: HciTransfer<'_>) -> Result<HciTransferResult> {
         match self {
             Self::Pio(pio) => pio.submit_raw(transfer),
@@ -174,18 +203,18 @@ impl<'a, Y: FnMut(u32)> Transport<'a, Y> {
         match self {
             Self::Pio(pio) => pio.wait_aspeed_cap_ctrl_clear(mask),
             Self::Dma {
-                yield_us, budget, ..
-            } => super::completion::poll(
-                *budget,
-                || {
-                    if regs.aspeed_slave_cap_ctrl() & mask == 0 {
-                        return Ok(Some(()));
-                    }
+                ring,
+                yield_us,
+                budget,
+            } => ring.completion_mode().wait_event(*budget, || {
+                if regs.aspeed_slave_cap_ctrl() & mask == 0 {
+                    return Ok(Some(()));
+                }
+                if ring.completion_mode().is_polling() {
                     yield_us(1);
-                    Ok(None)
-                },
-                I3cHciError::Timeout,
-            ),
+                }
+                Ok(None)
+            }),
         }
     }
     pub(crate) fn discard_partial_ibi(&mut self) -> Result<bool> {

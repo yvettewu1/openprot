@@ -178,6 +178,22 @@ rust_test(
     ],
 )
 
+# UART boundary used only by the AST1040 kernel test console.
+rust_library(
+    name = "ast1040_test_console",
+    srcs = ["uart/registers.rs"],
+    crate_root = "uart/registers.rs",
+    crate_name = "ast1040_test_console",
+    edition = "2024",
+    rustc_flags = ["-Copt-level=s"],
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    visibility = ["//target/ast10x0/tests/peripherals/i3c_hci/bare_metal:__pkg__"],
+    deps = [
+        "@ast1080_pac",
+        "@rust_crates//:cortex-m",
+    ],
+)
+
 # The four-entry PIO response FIFO must be serviced between back-to-back CCCs.
 # Executable rustc_flags do not optimize separately compiled driver libraries.
 # Keep explicit dbg/opt builds under the toolchain's normal optimization policy.

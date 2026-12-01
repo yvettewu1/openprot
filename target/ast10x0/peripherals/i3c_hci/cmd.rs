@@ -198,6 +198,54 @@ impl HciCommand {
     }
 }
 
+/// Target response format shared by PIO FIFOs and DMA status rings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetResponse {
+    pub raw: u32,
+    pub status: u8,
+
+    /// true means the target received data:
+    /// controller -> target private write.
+    pub target_received: bool,
+
+    pub ccc: bool,
+    pub tid: u8,
+    pub ccc_hdr: u8,
+    pub data_len: usize,
+}
+
+impl TargetResponse {
+    #[must_use]
+    pub const fn parse(raw: u32) -> Self {
+        Self {
+            raw,
+            status: ((raw >> 28) & 0x0f) as u8,
+            target_received: ((raw >> 27) & 1) != 0,
+            ccc: ((raw >> 26) & 1) != 0,
+            tid: ((raw >> 24) & 0x03) as u8,
+            ccc_hdr: ((raw >> 16) & 0xff) as u8,
+            data_len: (raw & 0xffff) as usize,
+        }
+    }
+
+    /// Bytes deposited in the target RX FIFO/DMA chunk pool. A target-transmit
+    /// notification (including an automatic CCC read) owns no RX data, even
+    /// when its response length field is nonzero.
+    #[must_use]
+    pub const fn received_len(self) -> usize {
+        if self.target_received {
+            self.data_len
+        } else {
+            0
+        }
+    }
+
+    #[must_use]
+    pub const fn success(self) -> bool {
+        self.status == 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HciResponse {
     pub raw: u32,

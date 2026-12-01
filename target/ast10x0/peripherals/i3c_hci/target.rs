@@ -14,7 +14,7 @@ use super::ccc::{
     I3C_CCC_SETDASA, I3C_CCC_SETMRL_BROADCAST, I3C_CCC_SETMRL_DIRECT, I3C_CCC_SETMWL_BROADCAST,
     I3C_CCC_SETMWL_DIRECT, I3C_CCC_SETNEWDA,
 };
-use super::cmd::{HciTargetCommand, TID_TARGET_IBI, TID_TARGET_RD_DATA};
+use super::cmd::{HciTargetCommand, TID_TARGET_IBI, TID_TARGET_RD_DATA, TargetResponse};
 use super::constants::{
     ASPEED_I3C_SLV_CAP_CTRL_ACCEPT_CR, ASPEED_I3C_SLV_CAP_CTRL_HJ_REQ,
     ASPEED_I3C_SLV_CAP_CTRL_HJ_WAIT, ASPEED_I3C_SLV_CAP_CTRL_IBI_REQ,
@@ -26,7 +26,7 @@ use super::daa::valid_i3c_address;
 use super::dma::{DmaTargetRx, Ring};
 
 use super::error::{I3cHciError, Result};
-use super::pio::{STAT_ALL_ERRORS, STAT_RESP_READY, TargetResponse};
+use super::pio::{STAT_ALL_ERRORS, STAT_RESP_READY};
 use super::registers::I3cHciRegisters;
 use super::transport::Transport;
 use super::types::InitMode;
@@ -152,6 +152,38 @@ impl HciTargetEvent {
     }
 }
 
+impl TryFrom<HciTargetEvent> for TargetEvent {
+    type Error = I3cHciError;
+
+    fn try_from(event: HciTargetEvent) -> Result<Self> {
+        Ok(match event {
+            HciTargetEvent::PrivateWrite { len } => TargetEvent::WriteReceived { len },
+            HciTargetEvent::Ccc { ccc, len } => TargetEvent::CccReceived { ccc, len },
+            HciTargetEvent::ReadComplete { len } => TargetEvent::ReadComplete { remaining: len },
+            HciTargetEvent::IbiComplete { status } => {
+                if status != 0 {
+                    return Err(I3cHciError::Transfer(status));
+                }
+                TargetEvent::IbiComplete
+            }
+            HciTargetEvent::Other(response)
+                if !response.ccc
+                    && !response.target_received
+                    && response.tid == super::cmd::TID_TARGET_IBI =>
+            {
+                if !response.success() {
+                    return Err(I3cHciError::Transfer(response.status));
+                }
+                TargetEvent::IbiComplete
+            }
+            HciTargetEvent::DmaComplete { status, .. } if status != 0 => {
+                return Err(I3cHciError::Transfer(status));
+            }
+            _ => TargetEvent::Other,
+        })
+    }
+}
+
 #[must_use = "target sessions require explicit shutdown"]
 pub struct I3cHciTarget<'a, Y: FnMut(u32)> {
     regs: &'a I3cHciRegisters,
@@ -201,6 +233,12 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
             return Err(error);
         }
         Ok(target)
+    }
+
+    /// Select completion waiting; poll_event remains nonblocking in either mode.
+    /// Keep the PIO drain ISR enabled while the waiting task sleeps.
+    pub fn set_completion_mode(&mut self, mode: super::completion::CompletionMode) -> Result<()> {
+        self.transport.set_completion_mode(mode)
     }
 
     #[must_use]
@@ -540,20 +578,20 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
             let len = response.data_len;
 
             // Both polling and IRQ delivery have already copied/drained RX.
-            Ok(Self::received_event(response.ccc, response.ccc_hdr, len))
+            Self::received_event(response.ccc, response.ccc_hdr, len)
         } else if response.ccc {
             // Hardware-serviced CCC reads have no RX FIFO bytes. Their TID
             // must not be mistaken for a queued private-read completion.
-            Ok(Self::received_event(true, response.ccc_hdr, 0))
+            Self::received_event(true, response.ccc_hdr, 0)
         } else if response.tid == TID_TARGET_RD_DATA {
             /*
              * Target transmitted previously queued read data.
              */
-            Ok(HciTargetEvent::ReadComplete {
+            HciTargetEvent::ReadComplete {
                 len: response.data_len,
-            })
+            }
         } else {
-            Ok(HciTargetEvent::Other(response))
+            HciTargetEvent::Other(response)
         };
 
         /*
@@ -564,7 +602,7 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
          */
         self.transport.pio_mut()?.rearm_pio_irqs(TARGET_PIO_IRQS);
 
-        event
+        Ok(event)
     }
 
     fn poll_dma_event(&mut self, rx: &mut [u8]) -> Result<Option<HciTargetEvent>> {
@@ -628,6 +666,21 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
 }
 
 impl<Y: FnMut(u32)> I3cTarget for I3cHciTarget<'_, Y> {
+    fn set_completion_mode(&mut self, mode: super::completion::CompletionMode) -> Result<()> {
+        I3cHciTarget::set_completion_mode(self, mode)
+    }
+    fn wait_event(&mut self, data: &mut [u8]) -> Result<TargetEvent> {
+        self.transport.completion_mode().wait_event(
+            self.transport.budget().saturating_add(1),
+            || {
+                let event = <Self as I3cTarget>::poll_event(self, data)?;
+                if event.is_none() {
+                    self.transport.on_poll_pending();
+                }
+                Ok(event)
+            },
+        )
+    }
     fn address(&self) -> Option<u8> {
         self.dynamic_addr()
     }
@@ -647,41 +700,15 @@ impl<Y: FnMut(u32)> I3cTarget for I3cHciTarget<'_, Y> {
         let Some(event) = I3cHciTarget::poll_event(self, data)? else {
             return Ok(None);
         };
-        Ok(Some(match event {
-            HciTargetEvent::PrivateWrite { len } => TargetEvent::WriteReceived { len },
-            HciTargetEvent::Ccc { ccc, len } => TargetEvent::CccReceived { ccc, len },
-            HciTargetEvent::ReadComplete { len } => TargetEvent::ReadComplete { remaining: len },
-            HciTargetEvent::IbiComplete { status } => {
-                if status != 0 {
-                    return Err(I3cHciError::Transfer(status));
-                }
-                TargetEvent::IbiComplete
-            }
-            HciTargetEvent::Other(response)
-                if !response.ccc
-                    && !response.target_received
-                    && response.tid == super::cmd::TID_TARGET_IBI =>
-            {
-                if !response.success() {
-                    return Err(I3cHciError::Transfer(response.status));
-                }
-                TargetEvent::IbiComplete
-            }
-            HciTargetEvent::DmaComplete { status, .. } if status != 0 => {
-                return Err(I3cHciError::Transfer(status));
-            }
-            _ => TargetEvent::Other,
-        }))
+        TargetEvent::try_from(event).map(Some)
     }
 }
 
 impl<Y: FnMut(u32)> I3cHciTarget<'_, Y> {
     fn wait_dma_event(&mut self, rx: &mut [u8]) -> Result<HciTargetEvent> {
-        super::completion::poll(
-            self.transport.budget(),
-            || self.poll_dma_event(rx),
-            I3cHciError::Timeout,
-        )
+        self.transport
+            .completion_mode()
+            .wait_event(self.transport.budget(), || self.poll_dma_event(rx))
     }
 }
 
@@ -731,5 +758,46 @@ mod event_tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn generic_events_preserve_tx_errors_and_unsolicited_status() {
+        for status in [0, 4, 10] {
+            let raw = (u32::from(status) << 28) | (u32::from(TID_TARGET_IBI) << 24);
+            let dma = HciTargetEvent::IbiComplete { status };
+            let pio = HciTargetEvent::Other(TargetResponse::parse(raw));
+            let expected = if status == 0 {
+                Ok(TargetEvent::IbiComplete)
+            } else {
+                Err(I3cHciError::Transfer(status))
+            };
+            assert_eq!(TargetEvent::try_from(dma), expected);
+            assert_eq!(TargetEvent::try_from(pio), expected);
+            // The same TID arriving through the unsolicited status ring must
+            // never complete the queued IBI command.
+            assert_eq!(
+                TargetEvent::try_from(status_event(raw)),
+                if status == 0 {
+                    Ok(TargetEvent::Other)
+                } else {
+                    Err(I3cHciError::Transfer(status))
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn generic_ccc_read_never_becomes_private_read_or_ibi_completion() {
+        for tid in [TID_TARGET_IBI, TID_TARGET_RD_DATA] {
+            let event = status_event(0x048c_0003 | (u32::from(tid) << 24));
+            assert_eq!(
+                TargetEvent::try_from(event),
+                Ok(TargetEvent::CccReceived { ccc: 0x8c, len: 0 }),
+            );
+        }
+        assert_eq!(
+            TargetEvent::try_from(HciTargetEvent::ReadComplete { len: 7 }),
+            Ok(TargetEvent::ReadComplete { remaining: 7 }),
+        );
     }
 }

@@ -53,9 +53,9 @@ Queue operations copy payloads into driver-owned DMA storage or hardware FIFO be
 
 ## Boundaries and current limits
 
-- No IRQ/NVIC setup or kernel dependency is added. Polling can be called by bare-metal code today and a Pigweed task later. Transfers still wait synchronously with bounded driver polling; these traits are not an async scheduler or ISR API.
+- Board code owns IRQ/NVIC setup. Transfers are synchronous with selectable polling or runtime-supplied interrupt waiting. The driver has no kernel dependency; the [Pigweed kernel adapter](../../backend/i3c_hci/README.md) supplies thread waiting separately.
 - A notification poll returns `None` when no event is ready; draining an event may perform bounded hardware polling. The controller poll preserves the caller's PIO signal-enable policy.
-- DMA errors retain their diagnostic string in `I3cHciError::Dma`.
+- DMA faults/timeouts retain their diagnostic string in `I3cHciError::Dma`. Runtime cancellation maps to I3cHciError::Cancelled.
 - Raw address-changing CCCs are rejected. Use I3cBusManagement so address changes and cached device state remain coordinated.
 - DMA payloads use variable-length, DWORD-aligned allocations from the reserved-SRAM budget assigned to each enabled DMA instance in `config::BUSES`. Controller transfers can use the available pool; concurrent target TX commands share it. Descriptor length and available contiguous SRAM bound each request, with no 64-byte per-transfer limit. Configured pools plus descriptor/IBI storage must fit the existing 128 KiB DMA region; a compile-time assertion enforces the driver budget. IBI receive capacity remains independently bounded by its chunk ring. `with_poll_budget` controls unsuccessful probes per phase in both transports. These are iteration budgets, not elapsed microseconds. PIO retains its existing yield hook; DMA retains tight polling.
 - A completed transfer releases its payload allocation. Failed/timed-out controller submissions retain their allocation because DMA may still reference it. Stop and reinitialize the ring before reusing those slots. Caller buffers may be reused when the synchronous API returns, since hardware uses driver-owned SRAM.
@@ -63,26 +63,47 @@ Queue operations copy payloads into driver-owned DMA storage or hardware FIFO be
 - With `from_board()` / `init_configured()`, `scl_hz` selects the command bank and generates PHY counters. Explicit low-level constructors still require BSP-provided timing matching their command rate.
 - Existing low-level APIs remain for diagnostics and incremental migration. This refactor establishes the application boundary; it does not remove all register/debug code from the backend.
 
-No builds or hardware tests were run as part of this refactor.
-
 ## Internal responsibilities
 
-- `master.rs` constructs controller commands and submits reads/writes through the selected transport. Immediate write payloads are handled in one submission helper.
-- `target.rs` checks target state, dispatches shared command words to PIO or DMA, and classifies received writes/CCCs.
-- `pio.rs` owns FIFO access. One drain helper handles word copying and padded tails; callers retain their existing overflow and error policies.
-- `dma.rs` owns padded descriptor writes, circular IBI data copies and chunk reclamation; `dma_memory.rs` owns backing storage and address validation. Controller and target status decoding remain separate because their layouts differ.
-- `core.rs` owns initialization and the successfully selected logical role. Vendor initialization runs once before bus enable.
-- `completion.rs` owns bounded polling adapters. PIO/DMA own nonblocking progress, acknowledgement and completion; the four former `*_wait.rs` files are removed.
+| Module | Responsibility |
+| --- | --- |
+| `api.rs` | Application controller/target traits and transport-independent events |
+| `core.rs`, `config.rs`, `aspeed.rs` | Board configuration, initialization, logical roles and PHY timing |
+| `master.rs` | Controller commands, shared transfer validation and discovered-device session |
+| `target.rs` | Target configuration, queueing and fallible conversion to application events |
+| `cmd.rs` | Controller/target descriptor encodings and response/IBI decoding |
+| `ccc.rs` | CCC definitions, kept separate from descriptor encoding |
+| `daa.rs`, `dat.rs`, `dct.rs` | Separate discovery, address-table and characteristic-table responsibilities |
+| `transport.rs` | Exactly one active PIO or DMA transport per session |
+| `completion.rs` | Polling/IRQ scheduling, deadlines, cancellation and shared event waiting |
+| `pio.rs` | FIFO ordering, partial IBI assembly and target fault recovery |
+| `dma.rs` | Descriptor progress, response acknowledgement and IBI chunk reclamation |
+| `dma_memory.rs` | Sole owner of descriptor, IBI and payload storage and the live DMA claim |
+| `irq.rs` | IRQ latching, source masking and optional target PIO FIFO draining |
+| `registers.rs` | PAC access only |
+| `diagnostics.rs` | Optional diagnostic formatting |
 
-DMA barriers, completion acknowledgements, and pointer publication remain explicit at their call sites. Sharing memory access does not combine the controller, target and DAA completion state machines.
+The Pigweed adapter remains outside the driver in `backend/i3c_hci`.
+Both completion policies drive the same transport state machines. Shared event
+waiting retains each caller's budget and yield behavior; it does not move FIFO
+or DMA ownership into the scheduler.
+
+`TargetResponse` is decoded in `cmd.rs` for both transports; the crate-root
+export is unchanged. `TryFrom<HciTargetEvent> for TargetEvent` rejects failed
+transmissions and keeps unsolicited DMA status and automatic CCC replies from
+being mistaken for queued IBI/private-read completion.
+
+DMA barriers, acknowledgement and pointer publication stay explicit at their
+call sites. The memory claim is retained on failed shutdown. Controller, target
+and paired V2 DAA completion remain separate state machines.
 
 ## Initialization role and wait boundary
 
 DMA mode follows `core.init_mode()`: `init_primary()` selects controller transfers; `init_secondary()` and `init_target()` select target transfers. Plain `init()` does not choose a logical role, so DMA ring initialization rejects it. Role is recorded only after successful initialization. The bus number selects independent SRAM storage, never the role. Later controller-role handoff requires stopping/reconfiguring the ring; this change does not implement dynamic role switching.
 
-Controller DMA follows descriptor publication → sampled event acknowledgement → DMA-idle probe → response-visibility probe → response dequeue. `progress_command` implements these phases; the shared polling adapter drives them. The wait helpers call one-shot readiness probes; the same probes and completion handling can be used by a future IRQ waiter. V2 DAA similarly separates pair publication, readiness observation, and completion/cancellation. PIO separates status readiness, waiting and response consumption. Target `poll_event` consumes an already-ready PIO response without entering the blocking response waiter.
+Controller DMA follows descriptor publication → sampled event acknowledgement → DMA-idle probe → response-visibility probe → response dequeue. `progress_command` implements these phases; the selected completion adapter drives them. Both policies use the same probes, response processing and ownership guards. V2 DAA similarly separates pair publication, readiness observation, and completion/cancellation. PIO separates status readiness, waiting and response consumption. Target `poll_event` consumes an already-ready PIO response without entering the blocking response waiter.
 
-Polling remains the only implemented wait policy. There is no IRQ-mode selector or new ISR/kernel integration yet. A Pigweed waiter must latch interrupt status before acknowledgement, avoid lost wakeups, preserve buffer lifetime through cancellation, and still check DMA SRAM visibility. It must not acknowledge the same event independently of the completion path. Public synchronous CCC/read/write APIs need not change when that waiter is added.
+Polling is the default wait policy. CompletionMode::Interrupt selects a registered runtime notification and deadline adapter, independent of PIO/DMA. The existing ISR owns latching; deferred consumers retain acknowledgment and buffer ownership. The separate Pigweed adapter supplies only notification, clock and waiting functions.
 
 ## Firmware bus configuration
 
@@ -116,7 +137,7 @@ The two session alternatives are mutually exclusive. The target constructor appl
 
 DMA storage is compactly allocated for enabled nodes with a nonzero DMA reservation on any supported bus, independent of role and selected transport. Each instance has private descriptor storage, an IBI-data ring and an aligned TX/RX pool segment. Disabled and zero-budget nodes allocate none of these DMA resources. Selecting PIO on a DMA-capable node retains its static reservation, so another test image can select DMA without editing the board table. All seven board instances can be configured, but their combined DMA budgets must fit the board SRAM region (for example, seven 4 KiB payload budgets plus current ring storage fit 128 KiB). Descriptor strides remain hardware-reported and validated separately from payload budgets.
 
-SCU/pinmux and physical wiring remain board responsibilities. DMA polling still uses its existing fixed budget. IRQ scheduling and secondary-to-active-controller handoff are not implemented by this configuration change.
+SCU/pinmux and physical wiring remain board responsibilities. DMA polling still uses its existing fixed budget. IRQ waiting is selected separately through the completion interface. Automatic secondary-to-active-controller handoff is not implemented.
 
 ### PHY timing
 
@@ -145,14 +166,14 @@ Reference: [ASPEED Zephyr PHY timing](https://github.com/AspeedTech-BMC/zephyr/b
 - `master.rs`: application `Controller` session, device resolution, bus operations and a low-level executor retained for hardware diagnostics. `controller.rs` is removed. Repeated address/PID wrappers are replaced by resolving an `I3cDevice` through the session once.
 - `cmd.rs`: pure V1/V2 encoding and rate selection. `ccc.rs`, `daa.rs`, `dat.rs`, and `dct.rs` remain separate. The device table now lives with DAT allocation.
 - `transport.rs`: one selected PIO or DMA backend; attachment validates bus, role and controller format. Controller DMA is no longer restricted to HCI0. Target `with_dma` now returns `Result`.
-- `completion.rs`: `Pending`, `Advanced`, `Complete` progress and bounded polling. Progress resets the per-stage budget; idle probes consume it. Budgets remain attempts rather than calibrated time. Target blocking DMA receive is now bounded too.
+- `completion.rs`: shared progress, polling and interrupt waiting. Polling progress resets the per-stage attempt budget; interrupt waits use a fixed monotonic deadline with timed rechecks for phases lacking a guaranteed IRQ.
 - `dma_memory.rs`: aligned storage, hardware-reported stride checks, address mapping and exclusive per-bus memory claims. Duplicate ring initialization is rejected before MMIO changes. Claims release on drop only after a confirmed stop; dropping a live or failed-to-stop ring retains its reservation. SRAM layout and identity bus mapping are unchanged.
 - `registers.rs`: PAC access only, including raw DWORD access to dynamic table windows not represented as PAC arrays. `aspeed.rs` owns vendor setup sequences. `diagnostics.rs` owns opt-in register dump formatting.
 - `error.rs`: typed DMA timeout versus fault classification; no message-string comparisons decide recovery.
 
-Ordinary PIO private/CCC transfers and DMA commands use nonblocking progress functions under the synchronous polling adapter. V2 DAA retains its paired publication and special terminal-NACK cleanup. Target command encoding, IBI chunk reclamation, DMA barriers, ACK-before-response order, and target TX length interpretation are retained.
+Ordinary PIO private/CCC transfers and DMA commands use nonblocking progress functions under the selected synchronous completion adapter. V2 DAA retains its paired publication and special terminal-NACK cleanup. Target command encoding, IBI chunk reclamation, DMA barriers, ACK-before-response order, and target TX length interpretation are retained.
 
-PIO controller event polling consumes only an available segment and does not wait for a later one. Keep the same output buffer until a complete event is returned. Both transports retain raw IBI metadata until controller event classification. Existing IRQ event latches can feed DMA completion without losing status already acknowledged by the ISR; there is still no Pigweed blocking waiter or new NVIC integration.
+PIO controller event polling consumes only an available segment and does not wait for a later one. Keep the same output buffer until a complete event is returned. Both transports retain raw IBI metadata until controller event classification. Existing IRQ event latches can feed DMA completion without losing status already acknowledged by the ISR; the separate Pigweed adapter and kernel IRQ test now provide blocking waits and guarded NVIC dispatch.
 
 Call `shutdown()` for both controller and target sessions. Loopback cleanup now stops both DMA sides before releasing their storage. Explicit reset/recovery remains necessary after a failed shutdown; a successful response alone does not authorize reusing an outstanding DMA buffer.
 
@@ -178,19 +199,37 @@ No additional reset or FIFO/ACK sequence was introduced by this review.
 ## Scheduling and ownership
 
 The internal Operation::advance method performs hardware progress without
-scheduling. The Polling adapter owns the unsuccessful-probe budget and invokes
-the PIO poll-yield hook. Regular controller commands, including CCCs, use guards
-that borrow their engine exclusively; PIO guards also borrow caller buffers.
-V2 paired DAA and hardware recovery keep their specialized sequences and use the
-shared polling helpers. No kernel primitive or IRQ wait has been implemented yet.
+scheduling. Polling owns the unsuccessful-probe budget and invokes the PIO yield
+hook. Interrupt completion arms notification before probing, rearms relevant
+sources, probes again and waits with a deadline. No kernel primitive is imported.
+Regular commands borrow their engine exclusively; PIO guards also borrow caller
+buffers. V2 paired DAA and recovery retain their specialized sequences.
 
-For Pigweed, add a task-context wait adapter: register/arm the wakeup, recheck
-progress to avoid a lost wakeup, then wait on the latched IRQ notification/deadline.
-DMA idle and SRAM visibility phases may need a bounded recheck even without a new
-interrupt. ISRs latch and mask I/O sources; deferred consumers own I/O W1C; they must not consume
-responses, reclaim chunks or free payloads. Cancelled/failed regular command
-guards block new submissions until reinitialization; live DMA storage stays
-reserved. IBI draining remains available for the MCTP ENEC diagnostic bypass.
+Controller PIO/DMA ISRs latch and mask I/O sources; deferred consumers own W1C,
+response consumption and DMA memory reclamation. The PIO target drain ISR is
+deliberately different: it drains response/RX FIFO data into static storage
+immediately to protect discovery bursts. It never accesses caller buffers.
+Notification runs after publishing data and leaving the driver's critical section.
+
+ASPEED private interrupts use a separate source latch: the ISR samples private
+status, saves it, acknowledges that sampled W1C mask, then renews the aggregator.
+`take_vendor_status()` retains its existing summary-bit meaning;
+`take_private_status()` returns the underlying private source bits. This does
+not acknowledge DMA/PIO status or consume response/IBI data.
+
+IRQ diagnostics are opt-in through `IsrEvents::set_diagnostics_enabled(true)`.
+`diagnostics()` copies the latest entry and hardware-service-exit snapshots
+plus cumulative entry/service/dispatch-exit counts. Snapshots read only status
+and enable registers. `IrqDiagnostics::trace()` formats the saved copy in task
+context, after the lock is released. Dispatch-exit increments after the waiter
+notification returns; it does not represent Cortex-M exception return. Clearing
+or unregistering the ISR disables capture and discards the snapshots. Capture
+does not consume any event latch or change interrupt masks.
+
+Cancelled/failed controller commands block new submissions until recovery or
+reinitialization; live DMA storage stays reserved. Interrupted DAA recovery also
+retains the fault latch. IBI draining remains available for the ENEC diagnostic
+response bypass. A cancelled event wait alone does not cancel queued target TX.
 
 discard_partial_ibi() abandons a partially copied PIO notification. Repeated
 calls drain at most one available segment each, without resetting shared FIFOs.
@@ -248,8 +287,63 @@ matching the controller API. Registration rejects a mismatched bus/context.
 Shutdown masks DMA ring signaling as well as core/PIO signals. Board code still
 masks NVIC before shutdown and unregisters after the session stops.
 
-Pigweed waiting/task wakeup integration is not implemented here. Its waiter
-must arm the relevant sources and recheck progress before sleeping. After an
-IRQ, idle/writeback/pointer visibility may require a bounded recheck without a
-second IRQ. Neither kernel wakeups nor these regression cases have been tested
-on hardware in this review.
+The runtime-neutral notification/wait interface is implemented; a concrete
+Pigweed adapter remains separate integration work. Idle/writeback/pointer
+visibility uses timed rechecks without requiring a second IRQ. Neither the new
+wait adapter nor its regression cases have been built or run on hardware.
+
+## Kernel-independent completion integration
+
+Existing standalone hardware tests keep their current completion policy. In
+particular, target_pio still defaults to its working FIFO-draining ISR; enabling
+that ISR does not select a scheduler or change transfer completion policy.
+
+The driver now exposes CompletionWait, InterruptCompletion, and CompletionMode
+for runtime adapters. The [Pigweed adapter](../../backend/i3c_hci/README.md) implements this contract without adding a kernel dependency to the peripheral crate.
+
+Integration order (with the bus NVIC interrupt masked):
+
+1. Provide one static CompletionWait implementation per bus. It needs an
+   ISR-safe, sticky notification, a monotonic microsecond clock, and an absolute
+   deadline wait. Cancellation must remain set across prepare() and wake the
+   waiter. prepare() must never discard notifications arriving afterward.
+2. Register the usual core.isr_ctx() after adding
+   .with_completion_waiter(&WAITER). Retain existing global/I/O signal setup.
+3. For PIO targets, retain enable_pio_irq(&STATIC_QUEUE) so responses/RX are
+   drained immediately in the ISR while the task sleeps. A deferred task alone
+   cannot protect the four-entry hardware response FIFO during discovery.
+4. Create InterruptCompletion::new(bus, &WAITER, timeout_us, recheck_us) and
+   select CompletionMode::Interrupt(completion) through the generic
+   I3cController::set_completion_mode or I3cTarget::set_completion_mode API.
+5. Unmask the bus interrupt. Existing private/CCC/discovery/target queue calls
+   use the selected policy. wait_event() waits for one application event;
+   poll_event() remains nonblocking. Drain buffered events until None.
+6. On teardown, cancel/wake and join the bus owner first, then mask interrupts,
+   stop the session, and unregister its ISR. Unregistration invalidates old
+   completion tokens and notifies their waiter. Static waiter storage must
+   outlive any already-dispatched callback. Never replace a live bus session.
+
+The waiting task arms notification before probing, arms phase-specific hardware
+sources, then probes again before blocking. IRQs are hints; only hardware/queue
+state establishes completion. DMA writeback/idle, partial event assembly, and
+recovery use bounded timer rechecks because no further IRQ is guaranteed.
+Interrupt timeouts are elapsed microseconds per wait/operation; legacy polling
+budgets remain iteration counts. Multi-command calls can contain several waits.
+
+Timeout/cancellation does not imply hardware stopped. Pending controller
+operations retain their existing fault/ownership guards; DMA SRAM is not
+reused until explicit stop succeeds. A cancelled target event wait leaves
+queued TX/IBI owned by hardware: resume event handling or shut down. After
+a cancelled/expired PIO IBI receive, retain its buffer or complete
+discard_partial_ibi() before reuse.
+
+Startup and DMA shutdown retain bounded polling because IRQ delivery may be
+disabled there. The ENEC diagnostic response bypass, descriptor layouts,
+response acknowledgment/OP1 ordering and IBI payload handling are unchanged.
+
+The new completion race/cancellation tests are in the driver's existing
+completion.rs test module. They do not require an RTOS. The separate
+[kernel IRQ image](../../tests/peripherals/i3c_hci/kernel/loopback/irq/README.md)
+exercises real Pigweed blocking, cancellation, deadlines and I3C traffic.
+Use CompletionMode::Polling to return to polling while retaining an existing
+target drain ISR.

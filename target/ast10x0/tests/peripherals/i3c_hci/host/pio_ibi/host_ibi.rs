@@ -5,6 +5,14 @@
 //! Run: rustc --edition 2024 --test host_ibi.rs -o /tmp/hci-ibi-tests && /tmp/hci-ibi-tests
 #![allow(dead_code)]
 
+// Production PIO uses a critical section when restoring its IRQ signal policy.
+// This model has thread-local latches, per-test registers and no concurrent ISR;
+// the shim only preserves that call boundary, not real interrupt exclusion.
+extern crate self as critical_section;
+pub fn with<R>(f: impl FnOnce(()) -> R) -> R {
+    f(())
+}
+
 #[path = "../../../../../peripherals/i3c_hci/cmd.rs"]
 mod cmd;
 #[path = "../../../../../peripherals/i3c_hci/completion.rs"]
@@ -37,6 +45,13 @@ mod master {
 mod irq {
     // This model exercises polling and latch-only delivery. IRQ queue/drain
     // coverage lives in production irq.rs and the opt-in PIO loopback test.
+    // This FIFO model does not register a runtime completion waiter.
+    pub(crate) fn completion_generation(
+        _: usize,
+        _: &'static dyn super::completion::CompletionWait,
+    ) -> Option<u32> {
+        None
+    }
     pub struct PioTargetIrqQueue<const N: usize, const B: usize>;
     pub struct TargetIrqHandle;
     impl TargetIrqHandle {
@@ -64,11 +79,13 @@ mod irq {
         static LATCH: Cell<u32> = const { Cell::new(0) };
         static MASKED: Cell<u32> = const { Cell::new(0) };
         static CORE_LATCH: Cell<u32> = const { Cell::new(0) };
+        static CORE_MASKED: Cell<u32> = const { Cell::new(0) };
     }
     pub fn reset() {
         LATCH.set(0);
         MASKED.set(0);
         CORE_LATCH.set(0);
+        CORE_MASKED.set(0);
     }
     pub fn inject(status: u32, masked: u32) {
         LATCH.set(LATCH.get() | status);
@@ -76,6 +93,9 @@ mod irq {
     }
     pub fn inject_core(status: u32) {
         CORE_LATCH.set(CORE_LATCH.get() | status);
+    }
+    pub fn mask_core(signals: u32) {
+        CORE_MASKED.set(CORE_MASKED.get() | signals);
     }
     pub fn pending_core() -> u32 {
         CORE_LATCH.get()
@@ -93,6 +113,9 @@ mod irq {
             let latched = CORE_LATCH.get() & mask;
             CORE_LATCH.set(CORE_LATCH.get() & !mask);
             (live, latched)
+        }
+        pub fn quiesce_core_signals<T>(&self, quiesce: impl FnOnce(u32) -> T) -> T {
+            quiesce(CORE_MASKED.replace(0))
         }
         pub fn quiesce_io_signals<T>(&self, quiesce: impl FnOnce(u32) -> T) -> T {
             quiesce(MASKED.replace(0))
@@ -119,6 +142,7 @@ mod registers {
     pub struct I3cHciRegisters {
         words: RefCell<VecDeque<(bool, u32)>>,
         signal_enable: Cell<u32>,
+        status_enable: Cell<u32>,
         pub status: Cell<u32>,
         pub hc: Cell<u32>,
         pub core_status: Cell<u32>,
@@ -144,6 +168,7 @@ mod registers {
             Self {
                 words: RefCell::new(words.into()),
                 signal_enable: Cell::new(0),
+                status_enable: Cell::new(0),
                 status: Cell::new(0),
                 hc: Cell::new(0),
                 core_status: Cell::new(0),
@@ -245,7 +270,10 @@ mod registers {
             self.signal_enable.get()
         }
         pub fn pio_intr_status_enable(&self) -> u32 {
-            0
+            self.status_enable.get()
+        }
+        pub fn write_pio_intr_status_enable(&self, mask: u32) {
+            self.status_enable.set(mask);
         }
         pub fn pio_queue_size(&self) -> u32 {
             0x04042004 // G7: four response entries.
@@ -1044,6 +1072,66 @@ fn target_response_ready_cannot_hide_live_or_latched_fifo_errors() {
 }
 
 #[test]
+fn daa_core_irq_policy_is_restored_only_after_successful_resume() {
+    use constants::*;
+    use error::I3cHciError;
+    for use_irq in [false, true] {
+        // Success, stuck queue reset, and stuck resume.
+        for failure in 0..3 {
+            let regs = registers::I3cHciRegisters::new(vec![(true, 0x01011302)]);
+            regs.hc
+                .set(HC_CONTROL_BUS_ENABLE | HC_CONTROL_PIO_MODE | HC_CONTROL_RESUME);
+            regs.core_status
+                .set(INTR_HC_INTERNAL_ERR | INTR_HC_SEQ_CANCEL);
+            regs.core_signals.set(MIPI_I3C_HCI_CORE_IRQS);
+            regs.hold_reset.set(failure == 1);
+            regs.hold_resume.set(failure == 2);
+            let driver = pio::I3cHciPio::new(&regs, |_| {});
+            let mut driver = if use_irq {
+                irq::inject_core(INTR_HC_INTERNAL_ERR | INTR_HC_SEQ_CANCEL);
+                irq::mask_core(INTR_HC_INTERNAL_ERR);
+                regs.core_signals
+                    .set(MIPI_I3C_HCI_CORE_IRQS & !INTR_HC_INTERNAL_ERR);
+                driver.with_irq_events(0)
+            } else {
+                driver
+            };
+            if use_irq {
+                irq::inject(pio::STAT_IBI_STATUS_THLD, pio::STAT_IBI_STATUS_THLD);
+            }
+            let result = driver.recover_after_daa_nack();
+            if failure == 0 {
+                assert_eq!(result, Ok(()));
+                assert_eq!(regs.hc_control() & HC_CONTROL_RESUME, 0);
+                assert_eq!(regs.core_signals.get(), MIPI_I3C_HCI_CORE_IRQS);
+                assert_eq!(regs.core_status.get(), INTR_HC_SEQ_CANCEL);
+                if use_irq {
+                    assert_eq!(irq::pending_core(), INTR_HC_SEQ_CANCEL);
+                }
+            } else {
+                assert_eq!(result, Err(I3cHciError::Timeout));
+                assert_eq!(
+                    driver.target_prepare_command(),
+                    Err(I3cHciError::RecoveryRequired)
+                );
+                if use_irq {
+                    assert_eq!(regs.core_signals.get() & INTR_HC_INTERNAL_ERR, 0);
+                }
+            }
+            // DAA recovery neither consumes nor resets pending IBI data/policy.
+            assert!(!regs.empty());
+            if use_irq {
+                let events = irq::isr_events(0).unwrap();
+                assert_eq!(events.take_io_status(), pio::STAT_IBI_STATUS_THLD);
+                events.rearm_io_signals(|saved| {
+                    assert_eq!(saved, pio::STAT_IBI_STATUS_THLD);
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn target_recovery_cancels_pending_ibi_and_read_with_polling_or_irq() {
     use constants::*;
     use error::I3cHciError;
@@ -1074,6 +1162,8 @@ fn target_recovery_cancels_pending_ibi_and_read_with_polling_or_irq() {
         regs.hold_reset.set(true);
         if use_irq {
             irq::inject_core(INTR_HC_INTERNAL_ERR | INTR_HC_SEQ_CANCEL);
+            irq::mask_core(INTR_HC_INTERNAL_ERR);
+            regs.core_signals.set(INTR_HC_SEQ_CANCEL);
             irq::inject(pio::STAT_RESP_READY, policy);
             regs.write_pio_intr_signal_enable(0);
         } else {

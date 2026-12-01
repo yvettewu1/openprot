@@ -560,6 +560,31 @@ impl I3cHciRegisters {
     }
 
     #[inline]
+    pub fn aspeed_private_intr_status(&self) -> u32 {
+        self.regs().i3ccontrol0e0().read().bits()
+    }
+
+    /// Acknowledge only the private status bits sampled by the caller (W1C).
+    #[inline]
+    pub fn write_aspeed_private_intr_status(&self, status: u32) {
+        // SAFETY: the PAC register is valid; write the sampled W1C mask without
+        // a read/modify/write that could acknowledge a newer event.
+        self.regs()
+            .i3ccontrol0e0()
+            .write(|w| unsafe { w.bits(status) });
+    }
+
+    #[inline]
+    pub fn aspeed_private_intr_status_enable(&self) -> u32 {
+        self.regs().i3ccontrol0e4().read().bits()
+    }
+
+    #[inline]
+    pub fn aspeed_private_intr_signal_enable(&self) -> u32 {
+        self.regs().i3ccontrol0e8().read().bits()
+    }
+
+    #[inline]
     pub fn aspeed_intr_summary(&self) -> u32 {
         self.regs().i3ccontrol0f0().read().bits()
     }

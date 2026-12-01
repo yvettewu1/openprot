@@ -16,11 +16,13 @@ pub unsafe fn run(
     let (bus_id, _) = super::i3c_setup::test_bus(true, io)?;
     let interrupt = super::i3c_setup::bus_interrupt(bus_id);
     NVIC::mask(interrupt);
+    // SAFETY: standalone startup owns SCU and all HCI ports.
     unsafe { super::i3c_setup::prepare_and_show(&[bus_id], false) };
     crate::info!("Board controller: HCI{} {:?}", bus_id, io);
+    // SAFETY: this image exclusively owns the configured controller port.
     let mut core = unsafe { I3cHciCore::from_board_with_io(bus_id, io, |_| {}) }
         .map_err(|_| "controller core creation failed")?;
-    let mut registered = false;
+    let mut irq_guard = None;
     let outcome = (|| -> Result<()> {
         core.init_configured()
             .map_err(|_| "controller init failed")?;
@@ -30,13 +32,7 @@ pub unsafe fn run(
         }
         core.disable_irq_signals();
         if irq {
-            let ctx = core.isr_ctx().map_err(|_| "ISR context creation failed")?;
-            if !ast10x0_i3c_hci::register_i3c_hci_irq_handler(bus_id as usize, ctx) {
-                return Err("IRQ registration failed");
-            }
-            registered = true;
-            NVIC::unpend(interrupt);
-            core.enable_irq_signals();
+            irq_guard = Some(super::i3c_setup::HciIrq::register(&core, None)?);
         } else if io == IoMode::Dma {
             core.enable_irq_signals(); // DMA polling, NVIC remains masked.
         }
@@ -48,8 +44,8 @@ pub unsafe fn run(
             bus
         };
         // Subscribe the fully initialized transport before IRQ delivery starts.
-        if irq {
-            unsafe { NVIC::unmask(interrupt) };
+        if let Some(guard) = &irq_guard {
+            guard.arm();
         }
         let result = test(&mut bus);
         // The ISR must not clear status/rearm queues while shutdown stops DMA.
@@ -64,9 +60,7 @@ pub unsafe fn run(
     })();
     NVIC::mask(interrupt);
     core.disable_irq_signals();
-    if registered {
-        ast10x0_i3c_hci::unregister_i3c_hci_irq_handler(bus_id as usize);
-    }
+    drop(irq_guard);
     if outcome.is_err() {
         super::i3c_setup::show_loopback_failure(core.regs(), io);
     }

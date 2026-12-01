@@ -5,6 +5,10 @@ firmware image is needed. It compiles the production PIO engine against the mode
 and checks short/segmented notifications, FIFO draining, overflow, source changes,
 errors, polling and IRQ rearming. The IRQ model follows the current
 snapshot/acknowledge/rearm APIs; it does not execute the real interrupt handler.
+Its critical-section shim assumes no concurrent ISR, and its registration shim
+rejects runtime interrupt completion. The included completion-policy cases use
+a separate fake waiter; actual IRQ exclusion and kernel wakeups need hardware
+integration testing.
 
 Additional cases repeat six private-write, IBI, private-read sequences in both
 polling and subscribed IRQ modes. They compare TX words and RX/IBI bytes, verify

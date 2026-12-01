@@ -11,12 +11,16 @@ pub mod i3c_mctp_setup;
 pub mod i3c_mctp_target;
 pub mod i3c_setup;
 
+#[cfg(not(feature = "kernel"))]
 use core::arch::global_asm;
 use core::fmt::{self, Write};
+#[cfg(not(feature = "kernel"))]
 use core::panic::PanicInfo;
-// Supplies the driver's critical-section implementation without a kernel.
+// Supplies the single-core interrupt-masking critical-section implementation.
+// Kernel wakeups occur after these driver critical sections have ended.
 use cortex_m as _;
 
+#[cfg(not(feature = "kernel"))]
 global_asm!(
     r#"
     .syntax unified
@@ -117,6 +121,7 @@ DefaultHandler:
 
 // AST1080 UART12/BMC-UART; the PAC names this instance Uart5.
 // The loader must configure UART clocks, pinmux, baud and line format.
+#[cfg(not(feature = "kernel"))]
 pub fn write_all(buf: &[u8]) {
     // SAFETY: Tests own this UART; no ISR logs or accesses the console.
     let uart = unsafe { &*ast1080_pac::Uart5::ptr() };
@@ -128,16 +133,16 @@ pub fn write_all(buf: &[u8]) {
     }
 }
 
-/// Read at most one byte without waiting. Standalone tests own this console;
-/// the loader supplies the same UART pin/baud setup used by write_all().
-pub(crate) fn try_read_byte() -> Option<u8> {
-    // SAFETY: no ISR or concurrent runtime accesses the standalone test UART.
-    let uart = unsafe { &*ast1080_pac::Uart5::ptr() };
-    if !uart.uartlsr().read().dr().bit() {
-        return None;
+// Kernel test logs use the serialized UART boundary. Waiting for space remains
+// outside the short interrupt-masked access.
+#[cfg(feature = "kernel")]
+pub fn write_all(buf: &[u8]) {
+    ast1040_test_console::prepare_console();
+    for &byte in buf {
+        while !ast1040_test_console::try_write_console_byte(byte) {
+            core::hint::spin_loop();
+        }
     }
-    uart.uartlcr().modify(|_, w| w.dlab().clear_bit());
-    Some(uart.uartrbr().read().bits() as u8)
 }
 
 struct Console;
@@ -162,6 +167,7 @@ macro_rules! error {
     ($($arg:tt)*) => { $crate::log("ERR", core::format_args!($($arg)*)) };
 }
 
+#[cfg(not(feature = "kernel"))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     cortex_m::interrupt::disable();
@@ -173,34 +179,42 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 
 // Shared dispatch for the existing optional IRQ tests on any configured port.
+#[cfg(not(feature = "kernel"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn i3c_test_irq_0() {
     ast10x0_i3c_hci::dispatch_i3c_hci_irq(0);
 }
+#[cfg(not(feature = "kernel"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn i3c_test_irq_1() {
     ast10x0_i3c_hci::dispatch_i3c_hci_irq(1);
 }
+#[cfg(not(feature = "kernel"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn i3c_test_irq_2() {
     ast10x0_i3c_hci::dispatch_i3c_hci_irq(2);
 }
+#[cfg(not(feature = "kernel"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn i3c_test_irq_3() {
     ast10x0_i3c_hci::dispatch_i3c_hci_irq(3);
 }
+#[cfg(not(feature = "kernel"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn i3c_test_irq_4() {
     ast10x0_i3c_hci::dispatch_i3c_hci_irq(4);
 }
+#[cfg(not(feature = "kernel"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn i3c_test_irq_5() {
     ast10x0_i3c_hci::dispatch_i3c_hci_irq(5);
 }
+#[cfg(not(feature = "kernel"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn i3c_test_irq_6() {
     ast10x0_i3c_hci::dispatch_i3c_hci_irq(6);
 }
+#[cfg(not(feature = "kernel"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn i3c_test_irq_7() {
     ast10x0_i3c_hci::dispatch_i3c_hci_irq(7);

@@ -2,13 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! MIPI I3C HCI DMA ring support including IBI reception.
-use super::HciResponse;
-use super::cmd::HciCommand;
+use super::cmd::{HciCommand, HciResponse, TargetResponse};
 use super::constants::{HC_CONTROL_BUS_ENABLE, HC_CONTROL_PIO_MODE, HC_CONTROL_RESUME};
 use super::core::{CommandDescriptor, HciSections, I3cHciCore};
 use super::error::{DmaError, I3cHciError, Result};
 use super::master::{HciTransfer, HciTransferResult, validate_transfer};
-use super::pio::TargetResponse;
 use super::registers::I3cHciRegisters;
 use core::arch::asm;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
@@ -160,17 +158,15 @@ struct IbiRingState {
 pub struct Ring {
     commands: CommandRingState,
     ibi: IbiRingState,
+    // Sole owner of descriptor, IBI and payload storage and its live DMA claim.
     memory: DmaMemory,
     active: core::cell::Cell<bool>,
     poll_budget: u32,
+    completion: super::completion::CompletionMode,
     irq_events: Option<&'static super::irq::IsrEvents>,
     pending_irq: core::cell::Cell<u32>,
     regs: I3cHciRegisters,
     mode: DmaMode,
-    descriptors: *mut DescriptorMemory,
-    ibi_data: *mut u8,
-    payload: *mut u8,
-    payload_capacity: usize,
     command_format: CommandDescriptor,
     command_stride: usize,
     response_stride: usize,
@@ -238,10 +234,6 @@ impl Ring {
         let mode = DmaMode::from_init_mode(core.init_mode())?;
         // Claim before any MMIO changes, so a second init cannot disrupt a live ring.
         let memory = DmaMemory::claim(regs.bus() as usize)?;
-        let descriptors = memory.descriptors;
-        let ibi_data = memory.ibi_data;
-        let payload = memory.payload;
-        let payload_capacity = memory.payload_capacity;
         let sections = core.sections();
         let rhs = sections.ring_headers_offset as usize;
         if rhs != 0x800 {
@@ -271,10 +263,6 @@ impl Ring {
             regs: unsafe { I3cHciRegisters::new(regs.bus()) }
                 .ok_or(DmaError::Fault("invalid DMA bus"))?,
             mode,
-            descriptors,
-            ibi_data,
-            payload,
-            payload_capacity,
             command_format: core
                 .command_descriptor()
                 .ok_or(DmaError::Fault("command format not detected"))?,
@@ -293,6 +281,7 @@ impl Ring {
                 ibi_chunk_ptr: 0,
             },
             trace,
+            completion: super::completion::CompletionMode::Polling,
             poll_budget: core
                 .board_config()
                 .map_or(DEFAULT_POLL_BUDGET, |config| config.poll_budget),
@@ -324,31 +313,41 @@ impl Ring {
         // Validate every complete allocation before clearing memory or publishing
         // bases; an enlarged user pool must remain inside DMA-addressable SRAM.
         dma_address(
-            ring.descriptors.cast(),
+            ring.memory.descriptors.cast(),
             core::mem::size_of::<DescriptorMemory>(),
         )?;
-        dma_address(ring.ibi_data, core::mem::size_of::<IbiDataMemory>())?;
-        dma_address(ring.payload, ring.payload_capacity)?;
+        dma_address(ring.memory.ibi_data, core::mem::size_of::<IbiDataMemory>())?;
+        dma_address(ring.memory.payload, ring.memory.payload_capacity)?;
         // NOLOAD SRAM is not zeroed by the shared startup. Explicitly initialize
         // it before the DMA engine owns any descriptor or buffer.
+        // SAFETY: the complete memory claim was validated above; the ring is
+        // stopped and no other owner can access these SRAM allocations.
         unsafe {
-            core::ptr::write_bytes(ring.descriptors, 0, 1);
-            core::ptr::write_bytes(ring.ibi_data, 0, IBI_CHUNK_SIZE * IBI_CHUNK_POOL_SIZE);
+            core::ptr::write_bytes(ring.memory.descriptors, 0, 1);
+            core::ptr::write_bytes(
+                ring.memory.ibi_data,
+                0,
+                IBI_CHUNK_SIZE * IBI_CHUNK_POOL_SIZE,
+            );
         }
         // Poison all response storage, including padding, so a misplaced DMA
         // write is distinguishable from untouched SRAM in the failure dump.
-        let responses = unsafe { addr_of_mut!((*ring.descriptors).responses).cast::<u32>() };
+        // SAFETY: the live claim owns aligned DescriptorMemory; this forms a
+        // pointer to its response storage without reading hardware-owned words.
+        let responses = unsafe { addr_of_mut!((*ring.memory.descriptors).responses).cast::<u32>() };
         for i in 0..RESPONSE_STORAGE_BYTES / 4 {
             unsafe {
                 write_volatile(responses.add(i), 0xffff_ffff);
             }
         }
         let cmd_addr = dma_address(
-            unsafe { addr_of_mut!((*ring.descriptors).commands).cast() },
+            // SAFETY: the claim owns this descriptor array; no reference escapes.
+            unsafe { addr_of_mut!((*ring.memory.descriptors).commands).cast() },
             ENTRIES * ring.command_stride,
         )?;
         let resp_addr = dma_address(
-            unsafe { addr_of_mut!((*ring.descriptors).responses).cast() },
+            // SAFETY: the claim owns this descriptor array; no reference escapes.
+            unsafe { addr_of_mut!((*ring.memory.descriptors).responses).cast() },
             ENTRIES * ring.response_stride,
         )?;
         ring.regs.write_dma_ring_cmd_base_lo(cmd_addr);
@@ -358,10 +357,11 @@ impl Ring {
         ring.regs.write_dma_ring_cr_setup(ENTRIES as u32);
         // Strides were all validated before programming any DMA base.
         let status_addr = dma_address(
-            unsafe { addr_of_mut!((*ring.descriptors).ibi_status).cast() },
+            // SAFETY: the claim owns this descriptor array; no reference escapes.
+            unsafe { addr_of_mut!((*ring.memory.descriptors).ibi_status).cast() },
             IBI_STATUS_RING_ENTRIES * ring.ibi_stride,
         )?;
-        let data_addr = dma_address(ring.ibi_data, IBI_CHUNK_SIZE * IBI_CHUNK_POOL_SIZE)?;
+        let data_addr = dma_address(ring.memory.ibi_data, IBI_CHUNK_SIZE * IBI_CHUNK_POOL_SIZE)?;
         ring.regs.write_dma_ring_ibi_status_base_lo(status_addr);
         ring.regs.write_dma_ring_ibi_status_base_hi(0);
         ring.regs.write_dma_ring_ibi_data_base_lo(data_addr);
@@ -455,7 +455,13 @@ impl Ring {
     }
 
     fn allocate_payload(&mut self, slot: usize, len: usize) -> DmaResult<*mut u8> {
-        if self.commands.payloads[slot].is_some() {
+        if self
+            .commands
+            .payloads
+            .get(slot)
+            .ok_or(DmaError::Fault("invalid DMA payload slot"))?
+            .is_some()
+        {
             return Err(DmaError::Fault(
                 "DMA slot still owns a payload buffer; reinitialize after failed transfer",
             ));
@@ -464,13 +470,23 @@ impl Ring {
             .checked_add(3)
             .ok_or(DmaError::Fault("DMA payload length overflow"))?
             & !3;
-        let offset = payload_offset(&self.commands.payloads, aligned, self.payload_capacity)
-            .ok_or(DmaError::Fault("DMA payload SRAM exhausted"))?;
-        let pointer = unsafe { self.payload.add(offset) };
+        let offset = payload_offset(
+            &self.commands.payloads,
+            aligned,
+            self.memory.payload_capacity,
+        )
+        .ok_or(DmaError::Fault("DMA payload SRAM exhausted"))?;
+        // SAFETY: payload_offset validated this allocation within our claimed
+        // SRAM pool; hardware cannot own a second allocation in this slot.
+        let pointer = unsafe { self.memory.payload.add(offset) };
         if len != 0 {
             dma_address(pointer, len)?;
         }
-        self.commands.payloads[slot] = Some(PayloadAllocation {
+        *self
+            .commands
+            .payloads
+            .get_mut(slot)
+            .ok_or(DmaError::Fault("invalid DMA payload slot"))? = Some(PayloadAllocation {
             offset,
             len: aligned,
         });
@@ -481,8 +497,10 @@ impl Ring {
     // Callers validate ring slots before accessing these descriptors.
     fn command_ptr(&self, slot: usize) -> *mut u32 {
         debug_assert!(slot < ENTRIES);
+        // SAFETY: callers bound slot to the ring; initialization validated
+        // hardware stride against the corresponding claimed descriptor storage.
         unsafe {
-            addr_of_mut!((*self.descriptors).commands)
+            addr_of_mut!((*self.memory.descriptors).commands)
                 .cast::<u8>()
                 .add(slot * self.command_stride)
                 .cast::<u32>()
@@ -491,8 +509,10 @@ impl Ring {
 
     fn response_ptr(&self, slot: usize) -> *mut u32 {
         debug_assert!(slot < ENTRIES);
+        // SAFETY: callers bound slot to the ring; initialization validated
+        // hardware stride against the corresponding claimed descriptor storage.
         unsafe {
-            addr_of_mut!((*self.descriptors).responses)
+            addr_of_mut!((*self.memory.descriptors).responses)
                 .cast::<u8>()
                 .add(slot * self.response_stride)
                 .cast::<u32>()
@@ -714,9 +734,15 @@ impl Ring {
             // Stop fetching before cancelling the suffix; preserve OP1 IBI fields.
             self.regs
                 .write_dma_ring_control(self.regs.dma_ring_control() & !RUNNING);
-            self.wait(I3cHciRegisters::dma_ring_status, RUNNING, 0)
+            self.wait_with_completion(
+                self.completion,
+                I3cHciRegisters::dma_ring_status,
+                RUNNING,
+                0,
+            )
+            .map_err(I3cHciError::from)?;
+            self.wait_aspeed_dma_idle(self.completion)
                 .map_err(I3cHciError::from)?;
-            self.wait_aspeed_dma_idle().map_err(I3cHciError::from)?;
             let stopped = (self.regs.dma_ring_operation2() & 0xff) as usize;
             if stopped != assign && stopped != end {
                 return Err(I3cHciError::InvalidArgs);
@@ -741,7 +767,8 @@ impl Ring {
             return Ok((first_response, None));
         };
         self.ack_events(intr & (COMPLETE | DMA_ERRORS));
-        self.wait_aspeed_dma_idle().map_err(I3cHciError::from)?;
+        self.wait_aspeed_dma_idle(self.completion)
+            .map_err(I3cHciError::from)?;
         unsafe {
             asm!("dsb sy", options(nostack, preserves_flags));
         }
@@ -883,10 +910,13 @@ impl Ring {
         words: &[u32],
     ) -> DmaResult<HciResponse> {
         let budget = self.poll_budget;
+        let completion = self.completion;
         let operation = self.begin_command(command, tid, words)?;
-        let result = super::completion::Polling { budget }.run(
+        let result = completion.run(
             operation,
+            budget,
             DmaError::Timeout("DMA command completion timeout"),
+            DmaError::Cancelled,
         );
         if result.is_err() {
             self.dump_dma_state("COMMAND FAILURE");
@@ -908,6 +938,23 @@ impl Ring {
             phase: CommandPhase::Event,
             completed: false,
         })
+    }
+
+    /// Configure only while the ring has no task-side operation in flight.
+    pub fn set_completion_mode(
+        &mut self,
+        completion: super::completion::CompletionMode,
+    ) -> Result<()> {
+        completion.validate_bus(self.regs.bus() as usize)?;
+        if !completion.is_polling() {
+            self.irq_events = super::irq::isr_events(self.regs.bus() as usize);
+        }
+        self.completion = completion;
+        Ok(())
+    }
+
+    pub(crate) fn completion_mode(&self) -> super::completion::CompletionMode {
+        self.completion
     }
 
     pub(crate) fn set_poll_budget(&mut self, budget: u32) {
@@ -1314,8 +1361,10 @@ impl Ring {
     }
     fn ibi_status_ptr(&self, index: usize) -> *mut u32 {
         debug_assert!(index < IBI_STATUS_RING_ENTRIES);
+        // SAFETY: callers validate the ring index; initialization validated the
+        // status stride against the claimed IBI descriptor storage.
         unsafe {
-            addr_of_mut!((*self.descriptors).ibi_status)
+            addr_of_mut!((*self.memory.descriptors).ibi_status)
                 .cast::<u8>()
                 .add(index * self.ibi_stride)
                 .cast::<u32>()
@@ -1324,7 +1373,7 @@ impl Ring {
 
     /// Copy from the circular chunk pool before returning ownership to hardware.
     fn copy_ibi_data(&self, output: &mut [u8]) {
-        let base = self.ibi_data;
+        let base = self.memory.ibi_data;
         for (i, byte) in output.iter_mut().enumerate() {
             let offset = (self.ibi.ibi_chunk_ptr * IBI_CHUNK_SIZE + i)
                 % (IBI_CHUNK_POOL_SIZE * IBI_CHUNK_SIZE);
@@ -1551,14 +1600,28 @@ impl Ring {
         if regs.bus() != self.regs.bus() {
             return Err(I3cHciError::InvalidArgs);
         }
+        self.commands.command_faulted.set(true);
+        let core_signals = self.irq_events.map(|events| {
+            events.quiesce_core_signals(|saved| {
+                let enabled = regs.intr_signal_enable();
+                regs.write_intr_signal_enable(enabled & !constants::INTR_HC_INTERNAL_ERR);
+                (enabled | saved) & constants::INTR_HC_INTERNAL_ERR
+            })
+        });
         // Leave ENABLE set so command/response pointer positions are retained.
         self.regs
             .write_dma_ring_control(self.regs.dma_ring_control() & !2);
-        self.wait(I3cHciRegisters::dma_ring_status, RUNNING, 0)
-            .map_err(I3cHciError::from)?;
+        self.wait_with_completion(
+            self.completion,
+            I3cHciRegisters::dma_ring_status,
+            RUNNING,
+            0,
+        )
+        .map_err(I3cHciError::from)?;
         // ASPEED DMA reuses the PIO FIFOs. Wait for both DMA engines before
         // resetting them, as in Linux aspeed_pio_fifo_reset().
-        self.wait_aspeed_dma_idle().map_err(I3cHciError::from)?;
+        self.wait_aspeed_dma_idle(self.completion)
+            .map_err(I3cHciError::from)?;
         let mask = constants::CMD_QUEUE_RST
             | constants::RESP_QUEUE_RST
             | constants::TX_FIFO_RST
@@ -1566,11 +1629,34 @@ impl Ring {
         regs.write_reset_control(mask);
         self.wait_reset_clear(regs, mask)?;
         self.ack_events(DMA_ERRORS);
+        // No other commands are queued. Retire the terminal DAA fault before
+        // RESUME, preserving unrelated core notifications and all IBI evidence.
+        let ack_core = || {
+            let status = regs.intr_status() & constants::INTR_HC_INTERNAL_ERR;
+            regs.write_intr_status(status);
+            status
+        };
+        if let Some(events) = self.irq_events {
+            let _ = events.snapshot_core_status(constants::INTR_HC_INTERNAL_ERR, ack_core);
+        } else {
+            ack_core();
+        }
         regs.set_hc_control(HC_CONTROL_RESUME);
         self.regs.write_dma_ring_control(ENABLE_RUN);
-        self.wait(I3cHciRegisters::dma_ring_status, 3, 3)
+        self.wait_with_completion(self.completion, I3cHciRegisters::dma_ring_status, 3, 3)
             .map_err(I3cHciError::from)?;
+        self.wait_with_completion(
+            self.completion,
+            I3cHciRegisters::hc_control,
+            HC_CONTROL_RESUME,
+            0,
+        )
+        .map_err(I3cHciError::from)?;
+        if let Some(saved) = core_signals {
+            regs.write_intr_signal_enable(regs.intr_signal_enable() | saved);
+        }
         self.dump_dma_state("DMA DAA end recovery");
+        self.commands.command_faulted.set(false);
         Ok(())
     }
 
@@ -1587,10 +1673,258 @@ impl Ring {
         }
         self.regs.write_dma_ring_control(0);
         self.wait(I3cHciRegisters::dma_ring_status, 3, 0)?;
-        self.wait_aspeed_dma_idle()?;
+        self.wait_aspeed_dma_idle(super::completion::CompletionMode::Polling)?;
         self.active.set(false);
         self.memory.stopped();
         Ok(())
+    }
+}
+
+impl Ring {
+    // Startup and shutdown must progress even without a registered ISR/waiter.
+    fn wait(&self, read: fn(&I3cHciRegisters) -> u32, mask: u32, expected: u32) -> DmaResult<()> {
+        self.wait_with_completion(
+            super::completion::CompletionMode::Polling,
+            read,
+            mask,
+            expected,
+        )
+    }
+
+    fn wait_with_completion(
+        &self,
+        completion: super::completion::CompletionMode,
+        read: fn(&I3cHciRegisters) -> u32,
+        mask: u32,
+        expected: u32,
+    ) -> DmaResult<()> {
+        let result = completion.poll(
+            self.poll_budget,
+            super::completion::WaitReason::Recheck,
+            || Ok((read(&self.regs) & mask == expected).then_some(())),
+            DmaError::Timeout("DMA ring control timeout"),
+            DmaError::Cancelled,
+        );
+        if result.is_err() {
+            self.snapshot();
+        }
+        result
+    }
+    fn wait_aspeed_dma_idle(&self, completion: super::completion::CompletionMode) -> DmaResult<()> {
+        for read in [
+            I3cHciRegisters::aspeed_wdma_debug_low,
+            I3cHciRegisters::aspeed_rdma_debug_low,
+        ] {
+            completion.poll(
+                self.poll_budget,
+                super::completion::WaitReason::Recheck,
+                || Ok((read(&self.regs) & 2 == 0).then_some(())),
+                DmaError::Timeout("ASPEED DMA engine busy timeout"),
+                DmaError::Cancelled,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn wait_daa_completion(&self, pending: &PendingDaa) -> Result<DaaCompletion> {
+        self.completion.poll(
+            self.poll_budget,
+            super::completion::WaitReason::Recheck,
+            || {
+                self.rearm_command_irqs();
+                self.try_daa_completion(pending)
+            },
+            I3cHciError::Dma(DmaError::Timeout("DMA DAA completion timeout")),
+            I3cHciError::Cancelled,
+        )
+    }
+    fn wait_reset_clear(&self, regs: &I3cHciRegisters, mask: u32) -> Result<()> {
+        self.completion.poll(
+            self.poll_budget,
+            super::completion::WaitReason::Recheck,
+            || Ok((regs.reset_control() & mask == 0).then_some(())),
+            I3cHciError::Dma(DmaError::Timeout("DMA queue reset timeout")),
+            I3cHciError::Cancelled,
+        )
+    }
+}
+
+impl Ring {
+    pub(crate) fn with_irq_events(mut self, bus: usize) -> Self {
+        if bus == self.regs.bus() as usize {
+            self.irq_events = super::irq::isr_events(bus);
+        }
+        self
+    }
+    fn rearm_command_irqs(&self) {
+        if self.completion.is_polling() {
+            return;
+        }
+        if let Some(events) = self.irq_events {
+            const COMMAND: u32 = (1 << 11) | DMA_ERRORS;
+            // Keep unrelated pending IBI notifications masked until their owner
+            // consumes them. Never acknowledge their status here.
+            let ready = self.event_status();
+            let mask = COMMAND & !ready;
+            events.rearm_selected_io_signals(mask, || {
+                self.regs.write_dma_ring_intr_signal_enable(
+                    self.regs.dma_ring_intr_signal_enable() | mask,
+                );
+            });
+        }
+    }
+
+    fn event_status(&self) -> u32 {
+        let (live, latched) = match self.irq_events {
+            Some(events) => events.snapshot_io_status(|| self.regs.dma_ring_intr_status()),
+            None => (self.regs.dma_ring_intr_status(), 0),
+        };
+        let status = self.pending_irq.get() | latched | live;
+        self.pending_irq.set(status);
+        status
+    }
+    fn ack_events(&self, mask: u32) {
+        if let Some(events) = self.irq_events {
+            events.ack_io_status(mask, || self.regs.write_dma_ring_intr_status(mask));
+            self.pending_irq.set(self.pending_irq.get() & !mask);
+            events.rearm_io_signals(|saved| {
+                self.regs.write_dma_ring_intr_signal_enable(
+                    self.regs.dma_ring_intr_signal_enable() | saved,
+                );
+            });
+        } else {
+            self.regs.write_dma_ring_intr_status(mask);
+            self.pending_irq.set(self.pending_irq.get() & !mask);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CommandPhase {
+    Event,
+    DmaIdle,
+    Response,
+}
+impl Ring {
+    fn require_active(&self) -> DmaResult<()> {
+        self.completion
+            .check_active()
+            .map_err(|_| DmaError::Cancelled)?;
+        if self.active.get() {
+            Ok(())
+        } else {
+            Err(DmaError::Fault("DMA ring is stopped"))
+        }
+    }
+}
+
+/// The exclusive ring borrow prevents another submission while this is pending.
+pub(crate) struct DmaCommandOperation<'a> {
+    ring: &'a mut Ring,
+    pending: PendingCommand,
+    phase: CommandPhase,
+    completed: bool,
+}
+impl super::completion::Operation for DmaCommandOperation<'_> {
+    type Output = HciResponse;
+    type Error = DmaError;
+    fn advance(&mut self) -> DmaResult<super::completion::Progress<HciResponse>> {
+        let progress = self.ring.progress_command(self.pending, &mut self.phase)?;
+        if matches!(&progress, super::completion::Progress::Complete(_)) {
+            self.completed = true;
+        }
+        Ok(progress)
+    }
+    fn prepare_wait(&mut self) -> super::completion::WaitReason {
+        if matches!(self.phase, CommandPhase::Event) {
+            self.ring.rearm_command_irqs();
+            // A completion bit can precede the dequeue pointer/writeback.
+            if self.ring.event_status() & ((1 << 11) | DMA_ERRORS) == 0 {
+                return super::completion::WaitReason::Interrupt;
+            }
+        }
+        super::completion::WaitReason::Recheck
+    }
+}
+
+impl Drop for DmaCommandOperation<'_> {
+    fn drop(&mut self) {
+        // Cancellation/timeout must not permit reuse of in-flight SRAM.
+        // IBI draining remains available for the diagnostic response bypass.
+        if !self.completed {
+            self.ring.commands.command_faulted.set(true);
+        }
+    }
+}
+impl Ring {
+    fn require_command_ready(&self) -> DmaResult<()> {
+        self.completion
+            .check_active()
+            .map_err(|_| DmaError::Cancelled)?;
+        if self.commands.command_faulted.get() {
+            Err(DmaError::Fault(
+                "DMA command recovery required; stop and reinitialize",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// OP1 contains independent command and IBI ownership fields.
+fn replace_pointer(op: u32, shift: u32, pointer: usize) -> u32 {
+    (op & !(0xff << shift)) | (((pointer as u32) & 0xff) << shift)
+}
+impl Ring {
+    fn publish_commands(&self, next: usize) {
+        self.regs.write_dma_ring_operation1(replace_pointer(
+            self.regs.dma_ring_operation1(),
+            0,
+            next,
+        ));
+    }
+    fn return_responses(&self, next: usize) {
+        self.regs.write_dma_ring_operation1(replace_pointer(
+            self.regs.dma_ring_operation1(),
+            8,
+            next,
+        ));
+    }
+}
+
+fn target_rx_chunks(response: TargetResponse) -> usize {
+    (response.received_len() + IBI_CHUNK_SIZE - 1) / IBI_CHUNK_SIZE
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    #[test]
+    fn ccc_reads_between_writes_do_not_consume_rx_chunks() {
+        // ENEC (one received byte), GETMWL/GETMRL/GETPID automatic replies,
+        // then an eight-byte private write. Queries must not shift that write.
+        let records = [
+            (0x0c80_0001, 1, 1),
+            (0x048b_0002, 0, 0),
+            (0x048c_0003, 0, 0),
+            (0x048d_0006, 0, 0),
+            (0x0800_0008, 8, 2),
+        ];
+        for (raw, len, chunks) in records {
+            let response = TargetResponse::parse(raw);
+            assert!(response.success());
+            assert_eq!(response.received_len(), len);
+            assert_eq!(target_rx_chunks(response), chunks);
+        }
+    }
+
+    #[test]
+    fn command_wrap_preserves_response_and_ibi_ownership() {
+        let op = 0xa57f0303;
+        let wrapped = replace_pointer(op, 0, 0);
+        assert_eq!(wrapped, 0xa57f0300);
+        assert_eq!(replace_pointer(wrapped, 8, 0), 0xa57f0000);
+        assert_eq!(replace_pointer(wrapped, 16, 0), 0xa5000300);
     }
 }
 
@@ -1718,192 +2052,5 @@ mod command_layout_tests {
             Ring::prepare_dma_command_words(HciCommand::V1(command), true, &[0; 8], 0x000a_0840);
         assert_eq!(&words[..2], &command.words);
         assert_eq!(&words[2..], &[0x4000_0008, 0x000a_0840, 0, 0, 0]);
-    }
-}
-
-impl Ring {
-    fn wait(&self, read: fn(&I3cHciRegisters) -> u32, mask: u32, expected: u32) -> DmaResult<()> {
-        let result = super::completion::poll(
-            self.poll_budget,
-            || Ok((read(&self.regs) & mask == expected).then_some(())),
-            DmaError::Timeout("DMA ring control timeout"),
-        );
-        if result.is_err() {
-            self.snapshot();
-        }
-        result
-    }
-    fn wait_aspeed_dma_idle(&self) -> DmaResult<()> {
-        for read in [
-            I3cHciRegisters::aspeed_wdma_debug_low,
-            I3cHciRegisters::aspeed_rdma_debug_low,
-        ] {
-            super::completion::poll(
-                self.poll_budget,
-                || Ok((read(&self.regs) & 2 == 0).then_some(())),
-                DmaError::Timeout("ASPEED DMA engine busy timeout"),
-            )?;
-        }
-        Ok(())
-    }
-
-    fn wait_daa_completion(&self, pending: &PendingDaa) -> Result<DaaCompletion> {
-        super::completion::poll(
-            self.poll_budget,
-            || self.try_daa_completion(pending),
-            I3cHciError::Dma(DmaError::Timeout("DMA DAA completion timeout")),
-        )
-    }
-    fn wait_reset_clear(&self, regs: &I3cHciRegisters, mask: u32) -> Result<()> {
-        super::completion::poll(
-            self.poll_budget,
-            || Ok((regs.reset_control() & mask == 0).then_some(())),
-            I3cHciError::Dma(DmaError::Timeout("DMA queue reset timeout")),
-        )
-    }
-}
-
-impl Ring {
-    pub(crate) fn with_irq_events(mut self, bus: usize) -> Self {
-        if bus == self.regs.bus() as usize {
-            self.irq_events = super::irq::isr_events(bus);
-        }
-        self
-    }
-    fn event_status(&self) -> u32 {
-        let (live, latched) = match self.irq_events {
-            Some(events) => events.snapshot_io_status(|| self.regs.dma_ring_intr_status()),
-            None => (self.regs.dma_ring_intr_status(), 0),
-        };
-        let status = self.pending_irq.get() | latched | live;
-        self.pending_irq.set(status);
-        status
-    }
-    fn ack_events(&self, mask: u32) {
-        if let Some(events) = self.irq_events {
-            events.ack_io_status(mask, || self.regs.write_dma_ring_intr_status(mask));
-            self.pending_irq.set(self.pending_irq.get() & !mask);
-            events.rearm_io_signals(|saved| {
-                self.regs.write_dma_ring_intr_signal_enable(
-                    self.regs.dma_ring_intr_signal_enable() | saved,
-                );
-            });
-        } else {
-            self.regs.write_dma_ring_intr_status(mask);
-            self.pending_irq.set(self.pending_irq.get() & !mask);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CommandPhase {
-    Event,
-    DmaIdle,
-    Response,
-}
-impl Ring {
-    fn require_active(&self) -> DmaResult<()> {
-        if self.active.get() {
-            Ok(())
-        } else {
-            Err(DmaError::Fault("DMA ring is stopped"))
-        }
-    }
-}
-
-/// The exclusive ring borrow prevents another submission while this is pending.
-pub(crate) struct DmaCommandOperation<'a> {
-    ring: &'a mut Ring,
-    pending: PendingCommand,
-    phase: CommandPhase,
-    completed: bool,
-}
-impl super::completion::Operation for DmaCommandOperation<'_> {
-    type Output = HciResponse;
-    type Error = DmaError;
-    fn advance(&mut self) -> DmaResult<super::completion::Progress<HciResponse>> {
-        let progress = self.ring.progress_command(self.pending, &mut self.phase)?;
-        if matches!(&progress, super::completion::Progress::Complete(_)) {
-            self.completed = true;
-        }
-        Ok(progress)
-    }
-}
-
-impl Drop for DmaCommandOperation<'_> {
-    fn drop(&mut self) {
-        // Cancellation/timeout must not permit reuse of in-flight SRAM.
-        // IBI draining remains available for the diagnostic response bypass.
-        if !self.completed {
-            self.ring.commands.command_faulted.set(true);
-        }
-    }
-}
-impl Ring {
-    fn require_command_ready(&self) -> DmaResult<()> {
-        if self.commands.command_faulted.get() {
-            Err(DmaError::Fault(
-                "DMA command recovery required; stop and reinitialize",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-/// OP1 contains independent command and IBI ownership fields.
-fn replace_pointer(op: u32, shift: u32, pointer: usize) -> u32 {
-    (op & !(0xff << shift)) | (((pointer as u32) & 0xff) << shift)
-}
-impl Ring {
-    fn publish_commands(&self, next: usize) {
-        self.regs.write_dma_ring_operation1(replace_pointer(
-            self.regs.dma_ring_operation1(),
-            0,
-            next,
-        ));
-    }
-    fn return_responses(&self, next: usize) {
-        self.regs.write_dma_ring_operation1(replace_pointer(
-            self.regs.dma_ring_operation1(),
-            8,
-            next,
-        ));
-    }
-}
-
-fn target_rx_chunks(response: TargetResponse) -> usize {
-    (response.received_len() + IBI_CHUNK_SIZE - 1) / IBI_CHUNK_SIZE
-}
-
-#[cfg(test)]
-mod ownership_tests {
-    use super::*;
-    #[test]
-    fn ccc_reads_between_writes_do_not_consume_rx_chunks() {
-        // ENEC (one received byte), GETMWL/GETMRL/GETPID automatic replies,
-        // then an eight-byte private write. Queries must not shift that write.
-        let records = [
-            (0x0c80_0001, 1, 1),
-            (0x048b_0002, 0, 0),
-            (0x048c_0003, 0, 0),
-            (0x048d_0006, 0, 0),
-            (0x0800_0008, 8, 2),
-        ];
-        for (raw, len, chunks) in records {
-            let response = TargetResponse::parse(raw);
-            assert!(response.success());
-            assert_eq!(response.received_len(), len);
-            assert_eq!(target_rx_chunks(response), chunks);
-        }
-    }
-
-    #[test]
-    fn command_wrap_preserves_response_and_ibi_ownership() {
-        let op = 0xa57f0303;
-        let wrapped = replace_pointer(op, 0, 0);
-        assert_eq!(wrapped, 0xa57f0300);
-        assert_eq!(replace_pointer(wrapped, 8, 0), 0xa57f0000);
-        assert_eq!(replace_pointer(wrapped, 16, 0), 0xa5000300);
     }
 }

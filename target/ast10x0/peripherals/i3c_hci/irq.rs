@@ -13,18 +13,19 @@
 //! - application event delivery and recovery remain in normal context;
 //! - the integration layer owns the NVIC vector and mask.
 
-use core::cell::UnsafeCell;
+use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use critical_section::Mutex;
 
+use super::cmd::TargetResponse;
 use super::constants::{
     ASPEED_INTR_SUM_CAP, ASPEED_INTR_SUM_INHOUSE, ASPEED_INTR_SUM_PIO, ASPEED_INTR_SUM_RHS,
     HC_CONTROL_RESUME, INTR_HC_INTERNAL_ERR, MAX_BUSES, MIPI_I3C_HCI_CORE_IRQS,
 };
 use super::core::IoMode;
 use super::error::{I3cHciError, Result};
-use super::pio::{STAT_ALL_ERRORS, STAT_RESP_READY, TargetResponse};
+use super::pio::{STAT_ALL_ERRORS, STAT_RESP_READY};
 use super::registers::I3cHciRegisters;
 
 /// Everything needed directly by the ISR for one HCI instance.
@@ -35,6 +36,7 @@ pub struct IsrCtx {
     regs: I3cHciRegisters,
     io_mode: IoMode,
     target: Option<TargetIrqBinding>,
+    waiter: Option<&'static dyn super::completion::CompletionWait>,
 }
 
 // SAFETY:
@@ -43,6 +45,18 @@ pub struct IsrCtx {
 unsafe impl Send for IsrCtx {}
 
 impl IsrCtx {
+    /// Optional runtime notification; register before enabling CPU interrupts.
+    /// The callback runs after publishing status/target FIFO records and after
+    /// releasing the driver's critical section. No kernel dependency is needed.
+    #[must_use]
+    pub fn with_completion_waiter(
+        mut self,
+        waiter: &'static dyn super::completion::CompletionWait,
+    ) -> Self {
+        self.waiter = Some(waiter);
+        self
+    }
+
     /// Construct an ISR context for one HCI bus.
     ///
     /// # Safety
@@ -56,8 +70,55 @@ impl IsrCtx {
             regs,
             io_mode,
             target: None,
+            waiter: None,
         })
     }
+}
+
+/// Read-only hardware snapshot. No response, RX or IBI FIFO ports are read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IrqSnapshot {
+    pub summary: u32,
+    pub private_status: u32,
+    pub private_status_enable: u32,
+    pub private_signal_enable: u32,
+    pub core_status: u32,
+    pub core_signal_enable: u32,
+    pub io_status: u32,
+    pub io_signal_enable: u32,
+}
+
+impl IrqSnapshot {
+    fn capture(regs: &I3cHciRegisters, mode: IoMode) -> Self {
+        Self {
+            summary: regs.aspeed_intr_summary(),
+            private_status: regs.aspeed_private_intr_status(),
+            private_status_enable: regs.aspeed_private_intr_status_enable(),
+            private_signal_enable: regs.aspeed_private_intr_signal_enable(),
+            core_status: regs.intr_status(),
+            core_signal_enable: regs.intr_signal_enable(),
+            io_status: match mode {
+                IoMode::Pio => regs.pio_intr_status(),
+                IoMode::Dma => regs.dma_ring_intr_status(),
+            },
+            io_signal_enable: match mode {
+                IoMode::Pio => regs.pio_intr_signal_enable(),
+                IoMode::Dma => regs.dma_ring_intr_signal_enable(),
+            },
+        }
+    }
+}
+
+/// Latest entry/service-exit pair and cumulative counts for one bus.
+/// SERVICE_EXIT is after hardware service/renew, before notifying the waiter.
+/// dispatch_exited counts returns from notify(), not Cortex-M exception returns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IrqDiagnostics {
+    pub entered: u32,
+    pub serviced: u32,
+    pub dispatch_exited: u32,
+    pub entry: IrqSnapshot,
+    pub service_exit: IrqSnapshot,
 }
 
 /// State passed from ISR context back to normal driver context.
@@ -68,8 +129,13 @@ pub struct IsrEvents {
     core_status: AtomicU32,
     io_status: AtomicU32,
     vendor_status: AtomicU32,
+    private_status: AtomicU32,
+    diagnostics: Mutex<Cell<Option<IrqDiagnostics>>>,
+    diagnostics_epoch: AtomicU32,
     masked_io_signals: AtomicU32,
+    masked_core_signals: AtomicU32,
     target_generation: AtomicU32,
+    registration_generation: AtomicU32,
 }
 
 impl IsrEvents {
@@ -78,8 +144,13 @@ impl IsrEvents {
             core_status: AtomicU32::new(0),
             io_status: AtomicU32::new(0),
             vendor_status: AtomicU32::new(0),
+            private_status: AtomicU32::new(0),
+            diagnostics: Mutex::new(Cell::new(None)),
+            diagnostics_epoch: AtomicU32::new(0),
             masked_io_signals: AtomicU32::new(0),
+            masked_core_signals: AtomicU32::new(0),
             target_generation: AtomicU32::new(0),
+            registration_generation: AtomicU32::new(0),
         }
     }
 
@@ -110,6 +181,29 @@ impl IsrEvents {
         })
     }
 
+    /// Transfer the saved core signal policy to task-side recovery. A failed
+    /// recovery must leave it masked; only a resumed transport may restore it.
+    pub(crate) fn quiesce_core_signals<T>(&self, quiesce: impl FnOnce(u32) -> T) -> T {
+        critical_section::with(|_| quiesce(self.masked_core_signals.swap(0, Ordering::AcqRel)))
+    }
+
+    fn ack_core_status(
+        &self,
+        sampled: u32,
+        mask_error: impl FnOnce() -> u32,
+        acknowledge: impl FnOnce(u32),
+    ) {
+        self.core_status
+            .fetch_or(sampled & MIPI_I3C_HCI_CORE_IRQS, Ordering::AcqRel);
+        if sampled & INTR_HC_INTERNAL_ERR != 0 {
+            // W1C alone can immediately reassert while HCI is suspended. Mask
+            // before ACK/notify so the recovery task can actually be scheduled.
+            self.masked_core_signals
+                .fetch_or(mask_error() & INTR_HC_INTERNAL_ERR, Ordering::AcqRel);
+        }
+        acknowledge(sampled);
+    }
+
     /// Capture the ISR's saved I/O policy and mask hardware as one operation.
     /// Recovery retains that policy until queues have been reset and resumed.
     pub(crate) fn quiesce_io_signals<T>(&self, quiesce: impl FnOnce(u32) -> T) -> T {
@@ -131,6 +225,14 @@ impl IsrEvents {
         });
     }
 
+    /// Rearm one deferred consumer without enabling unrelated pending sources.
+    pub(crate) fn rearm_selected_io_signals(&self, mask: u32, rearm: impl FnOnce()) {
+        critical_section::with(|_| {
+            self.masked_io_signals.fetch_and(!mask, Ordering::AcqRel);
+            rearm();
+        });
+    }
+
     /// Peek at pending PIO/DMA interrupt bits without clearing them.
     pub fn pending_io_status(&self) -> u32 {
         self.io_status.load(Ordering::Acquire)
@@ -141,6 +243,81 @@ impl IsrEvents {
         self.vendor_status.swap(0, Ordering::AcqRel)
     }
 
+    /// Take private source bits, separately from take_vendor_status()'s summary.
+    pub fn take_private_status(&self) -> u32 {
+        self.private_status.swap(0, Ordering::AcqRel)
+    }
+
+    fn ack_private_status(&self, sampled: u32, acknowledge: impl FnOnce(u32)) {
+        // Preserve both the existing summary API and the actual source before
+        // W1C. Ring/PIO status and response/IBI ownership are independent.
+        self.vendor_status
+            .fetch_or(ASPEED_INTR_SUM_INHOUSE, Ordering::AcqRel);
+        self.private_status.fetch_or(sampled, Ordering::AcqRel);
+        acknowledge(sampled);
+    }
+
+    /// Opt-in binary IRQ capture. Enabling starts fresh counters; disabling
+    /// releases the snapshots. Registration/clear also disables capture.
+    /// Call from the serialized bus owner; this does not change any IRQ mask.
+    pub fn set_diagnostics_enabled(&self, enabled: bool) {
+        critical_section::with(|cs| {
+            self.diagnostics_epoch.fetch_add(1, Ordering::Relaxed);
+            self.diagnostics
+                .borrow(cs)
+                .set(enabled.then(IrqDiagnostics::default));
+        });
+    }
+
+    /// Copy a consistent RAM snapshot without consuming interrupt evidence.
+    /// Format the result only in task context, outside the critical section.
+    pub fn diagnostics(&self) -> Option<IrqDiagnostics> {
+        critical_section::with(|cs| self.diagnostics.borrow(cs).get())
+    }
+
+    fn capture_entry(
+        &self,
+        cs: critical_section::CriticalSection<'_>,
+        capture: impl FnOnce() -> IrqSnapshot,
+    ) -> bool {
+        let cell = self.diagnostics.borrow(cs);
+        let Some(mut data) = cell.get() else {
+            return false;
+        };
+        data.entered = data.entered.wrapping_add(1);
+        data.entry = capture();
+        cell.set(Some(data));
+        true
+    }
+
+    fn capture_service_exit(
+        &self,
+        cs: critical_section::CriticalSection<'_>,
+        capture: impl FnOnce() -> IrqSnapshot,
+    ) {
+        let cell = self.diagnostics.borrow(cs);
+        if let Some(mut data) = cell.get() {
+            data.serviced = data.serviced.wrapping_add(1);
+            data.service_exit = capture();
+            cell.set(Some(data));
+        }
+    }
+
+    fn capture_dispatch_exit(&self, epoch: u32) {
+        critical_section::with(|cs| {
+            // A notification can overlap teardown on another core. Do not
+            // count an old dispatch in a newly enabled capture session.
+            if self.diagnostics_epoch.load(Ordering::Relaxed) != epoch {
+                return;
+            }
+            let cell = self.diagnostics.borrow(cs);
+            if let Some(mut data) = cell.get() {
+                data.dispatch_exited = data.dispatch_exited.wrapping_add(1);
+                cell.set(Some(data));
+            }
+        });
+    }
+
     /// Drop stale software state while NVIC is masked, before registration.
     /// This does not acknowledge hardware or restore masked signal enables.
     /// Never clear an active transport's latch.
@@ -148,7 +325,10 @@ impl IsrEvents {
         self.core_status.store(0, Ordering::Release);
         self.io_status.store(0, Ordering::Release);
         self.vendor_status.store(0, Ordering::Release);
+        self.private_status.store(0, Ordering::Release);
+        self.set_diagnostics_enabled(false);
         self.masked_io_signals.store(0, Ordering::Release);
+        self.masked_core_signals.store(0, Ordering::Release);
     }
 }
 
@@ -201,9 +381,28 @@ pub fn register_i3c_hci_irq_handler(bus: usize, ctx: IsrCtx) -> bool {
             return false;
         }
 
+        if let Some(waiter) = ctx.waiter {
+            for (other_bus, other) in BUS_ISR.iter().enumerate() {
+                if other_bus == bus {
+                    continue;
+                }
+                // SAFETY: all dispatch slots are protected by this critical section.
+                let other = unsafe { &*other.borrow(cs).get() };
+                if other
+                    .as_ref()
+                    .and_then(|ctx| ctx.waiter)
+                    .is_some_and(|bound| core::ptr::eq(bound, waiter))
+                {
+                    return false;
+                }
+            }
+        }
         *parked = Some(ctx);
 
         if let Some(events) = ISR_EVENTS.get(bus) {
+            events
+                .registration_generation
+                .fetch_add(1, Ordering::AcqRel);
             events.clear();
         }
 
@@ -218,36 +417,74 @@ pub fn unregister_i3c_hci_irq_handler(bus: usize) {
     let Some(slot) = BUS_ISR.get(bus) else {
         return;
     };
-
-    critical_section::with(|cs| {
+    let waiter = critical_section::with(|cs| {
         // SAFETY: serialized by the critical section.
         let parked = unsafe { &mut *slot.borrow(cs).get() };
-        if let Some(ctx) = parked.take() {
-            if let Some(binding) = ctx.target {
-                ctx.regs.write_pio_intr_signal_enable(0);
-                binding.storage.release();
-            }
+        let ctx = parked.take()?;
+        if let Some(events) = ISR_EVENTS.get(bus) {
+            events
+                .registration_generation
+                .fetch_add(1, Ordering::AcqRel);
+            // Retire capture before waking the owner. A late dispatch return
+            // must not update snapshots after this registration has ended.
+            // Preserve pending event latches for post-shutdown diagnostics.
+            events.set_diagnostics_enabled(false);
         }
+        if let Some(binding) = ctx.target {
+            ctx.regs.write_pio_intr_signal_enable(0);
+            binding.storage.release();
+        }
+        ctx.waiter
     });
+    // Unregistration invalidates the completion token and wakes a blocked owner.
+    if let Some(waiter) = waiter {
+        waiter.notify();
+    }
+}
+
+pub(crate) fn completion_generation(
+    bus: usize,
+    waiter: &'static dyn super::completion::CompletionWait,
+) -> Option<u32> {
+    let slot = BUS_ISR.get(bus)?;
+    critical_section::with(|cs| {
+        // SAFETY: the parked context remains inside the critical section.
+        let ctx = unsafe { &*slot.borrow(cs).get() }.as_ref()?;
+        if !core::ptr::eq(ctx.waiter?, waiter) {
+            return None;
+        }
+        Some(
+            ISR_EVENTS[bus]
+                .registration_generation
+                .load(Ordering::Acquire),
+        )
+    })
 }
 
 /// Entry point called by the platform/kernel interrupt vector.
 #[inline]
 pub fn dispatch_i3c_hci_irq(bus: usize) {
-    critical_section::with(|cs| {
-        let Some(slot) = BUS_ISR.get(bus) else {
-            return;
-        };
-
-        // SAFETY:
-        // The critical section excludes registration/unregistration while this
-        // borrowed context is in use.
-        let parked = unsafe { &*slot.borrow(cs).get() };
-
-        if let Some(ctx) = parked {
-            isr_service(ctx);
+    let dispatched = critical_section::with(|cs| {
+        let slot = BUS_ISR.get(bus)?;
+        let events = ISR_EVENTS.get(bus)?;
+        // SAFETY: serialized with registration and teardown.
+        let ctx = unsafe { &*slot.borrow(cs).get() }.as_ref()?;
+        let traced = events.capture_entry(cs, || IrqSnapshot::capture(&ctx.regs, ctx.io_mode));
+        isr_service(ctx);
+        if traced {
+            events.capture_service_exit(cs, || IrqSnapshot::capture(&ctx.regs, ctx.io_mode));
         }
+        let trace_epoch = traced.then(|| events.diagnostics_epoch.load(Ordering::Relaxed));
+        Some((ctx.waiter, events, trace_epoch))
     });
+    if let Some((waiter, events, trace_epoch)) = dispatched {
+        if let Some(waiter) = waiter {
+            waiter.notify();
+        }
+        if let Some(epoch) = trace_epoch {
+            events.capture_dispatch_exit(epoch);
+        }
+    }
 }
 
 fn isr_service(ctx: &IsrCtx) {
@@ -301,14 +538,12 @@ fn isr_service(ctx: &IsrCtx) {
     }
 
     if (summary & ASPEED_INTR_SUM_INHOUSE) != 0 {
-        /*
-         * Preserve the fact that a vendor interrupt occurred without touching
-         * target/IBI state in the ISR. Normal context can decode it later.
-         */
-        events
-            .vendor_status
-            .fetch_or(ASPEED_INTR_SUM_INHOUSE, Ordering::AcqRel);
-
+        // Match Zephyr: capture and W1C the private source before renewing
+        // the aggregator. Renew alone leaves the source asserted.
+        let sampled = regs.aspeed_private_intr_status();
+        events.ack_private_status(sampled, |status| {
+            regs.write_aspeed_private_intr_status(status);
+        });
         summary &= !ASPEED_INTR_SUM_INHOUSE;
     }
 
@@ -337,13 +572,15 @@ fn handle_core_irq(regs: &I3cHciRegisters, events: &IsrEvents) {
      * INTR_STATUS is W1C. Latch before clearing so normal driver context can
      * decide whether recovery is required.
      */
-    let relevant = status & MIPI_I3C_HCI_CORE_IRQS;
-
-    if relevant != 0 {
-        events.core_status.fetch_or(relevant, Ordering::AcqRel);
-    }
-
-    regs.write_intr_status(status);
+    events.ack_core_status(
+        status,
+        || {
+            let enabled = regs.intr_signal_enable();
+            regs.write_intr_signal_enable(enabled & !INTR_HC_INTERNAL_ERR);
+            enabled
+        },
+        |sampled| regs.write_intr_status(sampled),
+    );
 }
 
 fn handle_rhs_irq(regs: &I3cHciRegisters, events: &IsrEvents) {
@@ -698,6 +935,153 @@ impl Drop for TargetIrqHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suspended_core_masks_before_ack_and_preserves_deferred_io() {
+        let events = IsrEvents::new();
+        let other_core = MIPI_I3C_HCI_CORE_IRQS & !INTR_HC_INTERNAL_ERR;
+        let enabled = Cell::new(MIPI_I3C_HCI_CORE_IRQS);
+        let hardware = Cell::new(INTR_HC_INTERNAL_ERR);
+        events.io_status.store(0x1a00, Ordering::Release);
+        events.masked_io_signals.store(0x1e60, Ordering::Release);
+        // Model a suspended HCI: W1C leaves/reasserts the same raw core error.
+        // A second service must retain the original policy, even though masked.
+        for _ in 0..2 {
+            events.ack_core_status(
+                hardware.get(),
+                || {
+                    assert_eq!(
+                        events.core_status.load(Ordering::Acquire),
+                        INTR_HC_INTERNAL_ERR
+                    );
+                    enabled.replace(other_core)
+                },
+                |sampled| {
+                    assert_eq!(sampled, INTR_HC_INTERNAL_ERR);
+                    assert_eq!(enabled.get(), other_core);
+                    assert_eq!(
+                        events.masked_core_signals.load(Ordering::Acquire),
+                        INTR_HC_INTERNAL_ERR
+                    );
+                },
+            );
+            assert_eq!(hardware.get() & enabled.get(), 0);
+        }
+        assert_eq!(events.take_core_status(), INTR_HC_INTERNAL_ERR);
+        assert_eq!(events.pending_io_status(), 0x1a00);
+        events.rearm_io_signals(|saved| assert_eq!(saved, 0x1e60));
+        // Reading faults/acknowledging I/O must never re-enable the core source.
+        assert_eq!(enabled.get(), other_core);
+        let saved = events.quiesce_core_signals(|saved| saved);
+        assert_eq!(saved, INTR_HC_INTERNAL_ERR);
+        events.quiesce_core_signals(|saved| assert_eq!(saved, 0));
+        hardware.set(0); // Task recovery has resumed HCI.
+        enabled.set(enabled.get() | saved);
+        assert_eq!(enabled.get(), MIPI_I3C_HCI_CORE_IRQS);
+    }
+
+    #[test]
+    fn ordinary_core_notifications_do_not_mask_and_clear_discards_saved_policy() {
+        let events = IsrEvents::new();
+        let other = MIPI_I3C_HCI_CORE_IRQS & !INTR_HC_INTERNAL_ERR;
+        events.ack_core_status(
+            other,
+            || panic!("ordinary core notification must not mask signals"),
+            |sampled| assert_eq!(sampled, other),
+        );
+        assert_eq!(events.take_core_status(), other);
+        events.quiesce_core_signals(|saved| assert_eq!(saved, 0));
+        events.ack_core_status(INTR_HC_INTERNAL_ERR, || INTR_HC_INTERNAL_ERR, |_| {});
+        events.clear();
+        assert_eq!(events.take_core_status(), 0);
+        events.quiesce_core_signals(|saved| assert_eq!(saved, 0));
+    }
+
+    #[test]
+    fn private_irq_latches_before_w1c_and_preserves_other_sources() {
+        let events = IsrEvents::new();
+        events.io_status.store(0x1800, Ordering::Release);
+        events
+            .core_status
+            .store(INTR_HC_INTERNAL_ERR, Ordering::Release);
+        // Start with a different vendor summary bit already retained.
+        events
+            .vendor_status
+            .store(ASPEED_INTR_SUM_CAP, Ordering::Release);
+        let hardware = Cell::new(1 << 4); // DAA done.
+        let sampled = hardware.get();
+        events.ack_private_status(sampled, |mask| {
+            assert_eq!(events.private_status.load(Ordering::Acquire), sampled);
+            assert_eq!(mask, sampled);
+            // An IBI-done bit arriving after sampling must survive this W1C.
+            hardware.set((hardware.get() | (1 << 7)) & !mask);
+        });
+        assert_eq!(hardware.get(), 1 << 7);
+        assert_eq!(events.take_private_status(), 1 << 4);
+        assert_eq!(events.take_private_status(), 0);
+        assert_eq!(
+            events.take_vendor_status(),
+            ASPEED_INTR_SUM_CAP | ASPEED_INTR_SUM_INHOUSE
+        );
+        assert_eq!(events.pending_io_status(), 0x1800);
+        assert_eq!(events.take_core_status(), INTR_HC_INTERNAL_ERR);
+        events.ack_private_status(1 << 7, |_| {});
+        events.clear();
+        assert_eq!(events.take_private_status(), 0);
+        assert_eq!(events.take_vendor_status(), 0);
+    }
+
+    #[test]
+    fn irq_diagnostics_are_opt_in_and_do_not_consume_latches() {
+        let events = IsrEvents::new();
+        let reads = Cell::new(0u32);
+        critical_section::with(|cs| {
+            assert!(!events.capture_entry(cs, || {
+                reads.set(reads.get().wrapping_add(1));
+                IrqSnapshot::default()
+            }));
+        });
+        assert_eq!(reads.get(), 0);
+        assert_eq!(events.diagnostics(), None);
+        events.set_diagnostics_enabled(true);
+        let epoch = events.diagnostics_epoch.load(Ordering::Relaxed);
+        events.io_status.store(0x1800, Ordering::Release);
+        events.private_status.store(0x10, Ordering::Release);
+        let entry = IrqSnapshot {
+            summary: ASPEED_INTR_SUM_INHOUSE,
+            private_status: 0x10,
+            ..IrqSnapshot::default()
+        };
+        let exit = IrqSnapshot::default();
+        critical_section::with(|cs| {
+            assert!(events.capture_entry(cs, || entry));
+        });
+        let mut expected = IrqDiagnostics {
+            entered: 1,
+            entry,
+            ..IrqDiagnostics::default()
+        };
+        assert_eq!(events.diagnostics(), Some(expected));
+        critical_section::with(|cs| events.capture_service_exit(cs, || exit));
+        expected.serviced = 1;
+        expected.service_exit = exit;
+        assert_eq!(events.diagnostics(), Some(expected));
+        // Hardware service is complete but notify() has not returned yet.
+        assert_eq!(expected.dispatch_exited, 0);
+        events.capture_dispatch_exit(epoch);
+        expected.dispatch_exited = 1;
+        assert_eq!(events.diagnostics(), Some(expected));
+        assert_eq!(events.pending_io_status(), 0x1800);
+        assert_eq!(events.take_private_status(), 0x10);
+        events.set_diagnostics_enabled(false);
+        events.capture_dispatch_exit(epoch);
+        assert_eq!(events.diagnostics(), None);
+        events.set_diagnostics_enabled(true);
+        events.capture_dispatch_exit(epoch); // stale return after re-enabling
+        assert_eq!(events.diagnostics(), Some(IrqDiagnostics::default()));
+        events.clear();
+        assert_eq!(events.diagnostics(), None);
+    }
+
     #[test]
     fn acknowledgement_preserves_unrelated_events() {
         let events = IsrEvents::new();

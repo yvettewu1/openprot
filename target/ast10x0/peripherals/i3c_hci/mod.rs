@@ -36,8 +36,11 @@ pub use api::{
 pub use ccc::*;
 pub use cmd::{
     HciCommand, HciCommandKind, HciCommandV1, HciCommandV2, HciResponse, HciTargetCommand,
-    IbiStatus, TID_TARGET_IBI, TID_TARGET_RD_DATA, i2c_mode, i2c_v2_rate, i3c_sdr_mode,
-    i3c_sdr_v2_rate,
+    IbiStatus, TID_TARGET_IBI, TID_TARGET_RD_DATA, TargetResponse, i2c_mode, i2c_v2_rate,
+    i3c_sdr_mode, i3c_sdr_v2_rate,
+};
+pub use completion::{
+    CompletionMode, CompletionWait, InterruptCompletion, WaitOutcome, WaitReason,
 };
 pub use config::{BusConfig, BusRole, SclPeriods, TimingConfig, bus_config};
 pub use constants::*;
@@ -57,8 +60,8 @@ pub use dct::{DCT_V1_ENTRY_SIZE, DCT_V1_ENTRY_WORDS, DctEntryV1, read_dct_entry_
 pub use dma::{DmaIbiEvent, RhsInfo, Ring, init_rhs, parse_rhs_control, rhs_info};
 pub use error::{DmaError, I3cHciError, Result};
 pub use irq::{
-    IsrCtx, IsrEvents, PioTargetIrqQueue, dispatch_i3c_hci_irq, isr_events,
-    register_i3c_hci_irq_handler, unregister_i3c_hci_irq_handler,
+    IrqDiagnostics, IrqSnapshot, IsrCtx, IsrEvents, PioTargetIrqQueue, dispatch_i3c_hci_irq,
+    isr_events, register_i3c_hci_irq_handler, unregister_i3c_hci_irq_handler,
 };
 pub use master::Controller;
 pub use master::{
@@ -68,7 +71,7 @@ pub use master::{
 };
 pub use pio::{
     I3cHciPio, PioTargetFaultSnapshot, PioTargetFifoState, PioTargetTrace, PioTransferPairResult,
-    TargetResponse, bytes_from_word, word_from_bytes,
+    bytes_from_word, word_from_bytes,
 };
 pub use registers::I3cHciRegisters;
 pub use target::{

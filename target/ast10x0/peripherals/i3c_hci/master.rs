@@ -167,6 +167,11 @@ impl<'a, Y: FnMut(u32)> I3cHciMaster<'a, Y> {
         self.command_descriptor
     }
 
+    /// Select completion scheduling without changing descriptors or transport.
+    pub fn set_completion_mode(&mut self, mode: super::completion::CompletionMode) -> Result<()> {
+        self.transport.set_completion_mode(mode)
+    }
+
     pub fn with_poll_budget(mut self, poll_budget: u32) -> Self {
         self.transport = self.transport.with_poll_budget(poll_budget);
         self
@@ -796,6 +801,11 @@ impl<'a, Y: FnMut(u32), const N: usize> Controller<'a, Y, N> {
         })
     }
 
+    /// Use polling or an integration-owned interrupt wait for all transfers.
+    pub fn set_completion_mode(&mut self, mode: super::completion::CompletionMode) -> Result<()> {
+        self.master.set_completion_mode(mode)
+    }
+
     pub fn with_poll_budget(mut self, poll_budget: u32) -> Self {
         self.master = self.master.with_poll_budget(poll_budget);
         self
@@ -829,6 +839,21 @@ impl<'a, Y: FnMut(u32), const N: usize> Controller<'a, Y, N> {
 }
 
 impl<Y: FnMut(u32), const N: usize> I3cController for Controller<'_, Y, N> {
+    fn set_completion_mode(&mut self, mode: super::completion::CompletionMode) -> Result<()> {
+        Controller::set_completion_mode(self, mode)
+    }
+    fn wait_event(&mut self, payload: &mut [u8]) -> Result<ControllerEvent> {
+        self.master.transport.completion_mode().wait_event(
+            self.master.transport.budget().saturating_add(1),
+            || {
+                let event = self.poll_event(payload)?;
+                if event.is_none() {
+                    self.master.transport.on_poll_pending();
+                }
+                Ok(event)
+            },
+        )
+    }
     fn discover(&mut self) -> Result<usize> {
         self.topology.require_known()?;
         if self.devices.is_full() {

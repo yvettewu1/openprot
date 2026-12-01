@@ -46,6 +46,78 @@ pub unsafe fn run_with_target_irq(
     target_irq: bool,
     test: impl FnOnce(&Core, &Core, &mut dyn I3cController, &mut dyn I3cTarget, u64) -> Result<()>,
 ) -> Result<()> {
+    // SAFETY: caller owns the board for the complete shared lifecycle.
+    unsafe { run_internal(controller_io, target_io, format, target_irq, None, test) }
+}
+
+/// Kernel-independent notification endpoints for an IRQ-completed loopback.
+#[derive(Clone, Copy)]
+pub struct IrqCompletion {
+    pub controller: &'static dyn ast10x0_i3c_hci::CompletionWait,
+    pub target: &'static dyn ast10x0_i3c_hci::CompletionWait,
+    pub timeout_us: u32,
+    pub recheck_us: u32,
+}
+
+/// Use the same setup/teardown with IRQ completion on both ports.
+///
+/// # Safety
+/// Same board ownership as run(). The image's IRQ vectors must dispatch through
+/// the runtime required by these waiters (Pigweed InterruptGuard for pw_kernel).
+pub unsafe fn run_with_completion(
+    controller_io: IoMode,
+    target_io: IoMode,
+    format: CommandDescriptor,
+    completion: IrqCompletion,
+    test: impl FnOnce(&Core, &Core, &mut dyn I3cController, &mut dyn I3cTarget, u64) -> Result<()>,
+) -> Result<()> {
+    if completion.timeout_us == 0 || completion.recheck_us == 0 {
+        return Err("IRQ completion deadlines must be nonzero");
+    }
+    // SAFETY: same caller-owned hardware and sessions as the polling entry.
+    unsafe {
+        run_internal(
+            controller_io,
+            target_io,
+            format,
+            target_io == IoMode::Pio,
+            Some(completion),
+            test,
+        )
+    }
+}
+
+/// Own interrupt registrations separately from borrowed sessions. Field order
+/// preserves controller -> DMA target -> PIO target unregistration after shutdown.
+#[derive(Default)]
+struct LoopbackIrqs {
+    controller: Option<super::i3c_setup::HciIrq>,
+    target_dma: Option<super::i3c_setup::HciIrq>,
+    target_pio: Option<super::i3c_setup::TargetPioIrq>,
+}
+
+impl LoopbackIrqs {
+    fn mask(&self) {
+        if let Some(irq) = &self.controller {
+            irq.mask();
+        }
+        if let Some(irq) = &self.target_dma {
+            irq.mask();
+        }
+        if let Some(irq) = &self.target_pio {
+            irq.mask();
+        }
+    }
+}
+
+unsafe fn run_internal(
+    controller_io: IoMode,
+    target_io: IoMode,
+    format: CommandDescriptor,
+    target_irq: bool,
+    completion: Option<IrqCompletion>,
+    test: impl FnOnce(&Core, &Core, &mut dyn I3cController, &mut dyn I3cTarget, u64) -> Result<()>,
+) -> Result<()> {
     if target_irq && target_io != IoMode::Pio {
         return Err("target IRQ draining requires PIO");
     }
@@ -78,14 +150,22 @@ pub unsafe fn run_with_target_irq(
         unsafe { Core::from_board_with_io(target_bus, target_io, no_yield as fn(u32)) }
             .map_err(|_| "target core creation failed")?;
     let mut diagnosed = false;
-    let mut irq_guard = None;
+    let mut irqs = LoopbackIrqs::default();
     let outcome = (|| -> Result<()> {
         peer_core
             .init_configured()
             .map_err(|_| "target core init failed")?;
         peer_core.trace_timing(|args| crate::info!("{}", args));
         if target_irq {
-            irq_guard = Some(super::i3c_setup::TargetPioIrq::register(&peer_core)?);
+            irqs.target_pio = Some(super::i3c_setup::TargetPioIrq::register_with_waiter(
+                &peer_core,
+                completion.map(|wait| wait.target),
+            )?);
+        } else if let Some(wait) = completion {
+            irqs.target_dma = Some(super::i3c_setup::HciIrq::register(
+                &peer_core,
+                Some(wait.target),
+            )?);
         }
         let peer_ring = if target_io == IoMode::Dma {
             let ring = Ring::init(&peer_core).map_err(|error| {
@@ -165,14 +245,53 @@ pub unsafe fn run_with_target_irq(
             let mut master =
                 Master::from_master(master).map_err(|_| "controller session setup failed")?;
             let result = (|| {
-                if let Some(guard) = &irq_guard {
+                if let Some(wait) = completion {
+                    irqs.controller = Some(super::i3c_setup::HciIrq::register(
+                        &core,
+                        Some(wait.controller),
+                    )?);
+                    let controller_mode = ast10x0_i3c_hci::InterruptCompletion::new(
+                        usize::from(controller_bus),
+                        wait.controller,
+                        wait.timeout_us,
+                        wait.recheck_us,
+                    )
+                    .map_err(|_| "controller completion registration failed")?;
+                    let target_mode = ast10x0_i3c_hci::InterruptCompletion::new(
+                        usize::from(target_bus),
+                        wait.target,
+                        wait.timeout_us,
+                        wait.recheck_us,
+                    )
+                    .map_err(|_| "target completion registration failed")?;
+                    master
+                        .set_completion_mode(ast10x0_i3c_hci::CompletionMode::Interrupt(
+                            controller_mode,
+                        ))
+                        .map_err(|_| "controller completion setup failed")?;
+                    // PIO target completion is selected after attaching its
+                    // static IRQ queue below; DMA already owns its ring.
+                    if let Some(guard) = &irqs.target_pio {
+                        guard.arm(&mut peer)?;
+                    }
+                    peer.set_completion_mode(ast10x0_i3c_hci::CompletionMode::Interrupt(
+                        target_mode,
+                    ))
+                    .map_err(|_| "target completion setup failed")?;
+                    if let Some(guard) = &irqs.target_dma {
+                        guard.arm();
+                    }
+                    if let Some(guard) = &irqs.controller {
+                        guard.arm();
+                    }
+                    return test(&core, &peer_core, &mut master, &mut peer, identity.pid);
+                }
+                if let Some(guard) = &irqs.target_pio {
                     guard.arm(&mut peer)?;
                 }
                 test(&core, &peer_core, &mut master, &mut peer, identity.pid)
             })();
-            if let Some(guard) = &irq_guard {
-                guard.mask();
-            }
+            irqs.mask();
             if result.is_err() {
                 show_failure(&core, &peer_core, controller_io, target_io);
                 diagnosed = true;
@@ -190,9 +309,7 @@ pub unsafe fn run_with_target_irq(
             show_failure(&core, &peer_core, controller_io, target_io);
             diagnosed = true;
         }
-        if let Some(guard) = &irq_guard {
-            guard.mask();
-        }
+        irqs.mask();
         // This also covers target configuration or controller initialization errors
         // after the target transport was attached, before the test body was entered.
         let target_stopped = peer.shutdown().map_err(|error| {
@@ -210,8 +327,8 @@ pub unsafe fn run_with_target_irq(
         show_failure(&core, &peer_core, controller_io, target_io);
     }
     // No setup/cleanup error may leave either port delivering interrupts.
-    drop(irq_guard);
-    // Controller NVIC stays masked. Masking signals does not stop DMA;
+    drop(irqs);
+    // Both NVIC sources are masked. Masking signals does not stop DMA;
     // explicit stop attempts above and in init/attachment handle that separately.
     core.disable_irq_signals();
     peer_core.disable_irq_signals();
@@ -362,6 +479,122 @@ pub fn next_controller_event(
     Err("controller event timeout")
 }
 
+/// Consume setup CCCs before the expected private write. A returned RX event
+/// is checked immediately, before another event can overwrite the scratch data.
+pub fn expect_target_write(
+    peer: &mut dyn I3cTarget,
+    rx: &mut [u8],
+    expected: &[u8],
+    polls: u32,
+) -> Result<()> {
+    for _ in 0..16 {
+        match next_target_event(peer, rx, polls).map_err(|_| "target write receive failed")? {
+            TargetEvent::CccReceived { .. } => {}
+            TargetEvent::WriteReceived { len } => {
+                if len != expected.len() || rx.get(..len) != Some(expected) {
+                    return Err("target write payload mismatch");
+                }
+                return Ok(());
+            }
+            _ => return Err("unexpected target event during write"),
+        }
+    }
+    Err("target write event not found")
+}
+
+pub fn expect_target_read_complete(
+    peer: &mut dyn I3cTarget,
+    rx: &mut [u8],
+    polls: u32,
+) -> Result<()> {
+    match next_target_event(peer, rx, polls) {
+        Ok(TargetEvent::ReadComplete { remaining: 0 }) => Ok(()),
+        Ok(TargetEvent::ReadComplete { .. }) => {
+            Err("target read completion reports remaining data")
+        }
+        Ok(event) => {
+            crate::error!("Unexpected target read event: {:?}", event);
+            Err("unexpected target event after read")
+        }
+        Err(error) => {
+            crate::error!("Target read completion: {:?}", error);
+            Err("target read completion failed")
+        }
+    }
+}
+
+/// Validate one copied notification, independently of the polling/IRQ waiter.
+pub fn check_ibi(
+    event: ControllerEvent,
+    payload: &[u8],
+    device: I3cDevice,
+    expected: &[u8],
+) -> Result<()> {
+    if event
+        != (ControllerEvent::TargetInterrupt {
+            dynamic_addr: device.dynamic_addr,
+            payload_len: expected.len(),
+        })
+        || payload.get(..expected.len()) != Some(expected)
+    {
+        return Err("IBI address or payload mismatch");
+    }
+    Ok(())
+}
+
+/// Poll both ports until reception and target completion have been consumed.
+/// Keep servicing the target even if the controller received a malformed IBI,
+/// so a target error is not hidden by the payload assertion.
+pub fn complete_ibi_polling(
+    master: &mut dyn I3cController,
+    peer: &mut dyn I3cTarget,
+    device: I3cDevice,
+    expected: &[u8],
+    peer_rx: &mut [u8],
+    polls: u32,
+) -> Result<()> {
+    let mut payload = [0u8; 8];
+    let mut got_ibi = false;
+    let mut ibi_matches = false;
+    let mut target_done = false;
+    for _ in 0..polls {
+        if !got_ibi {
+            if let Some(event) = master
+                .poll_event(&mut payload)
+                .map_err(|_| "DMA IBI receive failed")?
+            {
+                ibi_matches = check_ibi(event, &payload, device, expected).is_ok();
+                got_ibi = true;
+            }
+        }
+        if !target_done {
+            if let Some(event) = peer.poll_event(peer_rx).map_err(|e| {
+                crate::error!("Target IBI completion: {:?}", e);
+                "target IBI completion failed"
+            })? {
+                match event {
+                    TargetEvent::IbiComplete => target_done = true,
+                    _ => return Err("unexpected target event during IBI"),
+                }
+            }
+        }
+        if got_ibi && target_done {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !got_ibi {
+        return Err("DMA IBI timeout");
+    }
+    if !target_done {
+        return Err("target IBI completion timeout");
+    }
+    if !ibi_matches {
+        return Err("DMA IBI address/payload mismatch");
+    }
+    Ok(())
+}
+
 /// Shared V1/V2 DMA/DMA assertions. Only the controller descriptor capability
 /// differs; preserve the same six rounds, IBI-first sequence and read delay.
 pub fn dma_rounds(
@@ -423,52 +656,7 @@ pub fn dma_rounds(
             crate::error!("Target IBI request: {:?}", e);
             "target IBI request failed"
         })?;
-        let mut payload = [0u8; 8];
-        let mut got_ibi = false;
-        let mut ibi_matches = false;
-        let mut target_done = false;
-        for _ in 0..POLLS {
-            if !got_ibi {
-                if let Some(event) = master
-                    .poll_event(&mut payload)
-                    .map_err(|_| "DMA IBI receive failed")?
-                {
-                    ibi_matches = matches!(event,
-                        ControllerEvent::TargetInterrupt { dynamic_addr, payload_len }
-                            if dynamic_addr == device.dynamic_addr && payload_len == IBI.len()
-                    ) && payload[..IBI.len()] == IBI;
-                    // Consume the target completion even on a malformed
-                    // IBI so its raw error response is not hidden.
-                    got_ibi = true;
-                }
-            }
-            if !target_done {
-                if let Some(event) = peer.poll_event(&mut peer_rx).map_err(|e| {
-                    crate::error!("Target IBI completion: {:?}", e);
-                    "target IBI completion failed"
-                })? {
-                    match event {
-                        TargetEvent::IbiComplete => {
-                            target_done = true;
-                        }
-                        _ => return Err("unexpected target event during IBI"),
-                    }
-                }
-            }
-            if got_ibi && target_done {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !got_ibi {
-            return Err("DMA IBI timeout");
-        }
-        if !target_done {
-            return Err("target IBI completion timeout");
-        }
-        if !ibi_matches {
-            return Err("DMA IBI address/payload mismatch");
-        }
+        complete_ibi_polling(master, peer, device, &IBI, &mut peer_rx, POLLS)?;
         crate::info!("ROUND {} DMA IBI PASS: ae 2b", round);
 
         peer.queue_read(&expected)

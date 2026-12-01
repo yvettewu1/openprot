@@ -6,6 +6,31 @@ use super::error::DmaError;
 use super::registers::I3cHciRegisters;
 use core::ptr::read_volatile;
 
+impl super::irq::IrqDiagnostics {
+    /// Format previously captured RAM only; call from normal task context.
+    pub fn trace(&self, bus: u8, output: fn(core::fmt::Arguments<'_>)) {
+        output(format_args!(
+            "IRQ HCI{} counts: ENTER={} SERVICE_EXIT={} DISPATCH_EXIT={}",
+            bus, self.entered, self.serviced, self.dispatch_exited,
+        ));
+        for (stage, snapshot) in [("ENTRY", self.entry), ("SERVICE_EXIT", self.service_exit)] {
+            output(format_args!(
+                "IRQ HCI{} {}: SUMMARY={:08x} PRIVATE={:08x} PRIVATE_STATUS_EN={:08x} PRIVATE_SIGNAL_EN={:08x} CORE={:08x} CORE_SIGNAL_EN={:08x} IO={:08x} IO_SIGNAL_EN={:08x}",
+                bus,
+                stage,
+                snapshot.summary,
+                snapshot.private_status,
+                snapshot.private_status_enable,
+                snapshot.private_signal_enable,
+                snapshot.core_status,
+                snapshot.core_signal_enable,
+                snapshot.io_status,
+                snapshot.io_signal_enable,
+            ));
+        }
+    }
+}
+
 impl super::pio::PioTargetTrace {
     /// Format a previously captured binary record after FIFO service has stopped.
     /// No register reads here: fault evidence must describe the pre-reset state.

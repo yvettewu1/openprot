@@ -10,6 +10,8 @@ pub enum I3cHciError {
     InvalidBus,
     InvalidArgs,
     Timeout,
+    /// Runtime wait cancelled or its IRQ registration was removed/replaced.
+    Cancelled,
     Busy,
     /// Bus addresses or command ownership are uncertain; recover before submission.
     RecoveryRequired,
@@ -33,12 +35,14 @@ pub type Result<T> = core::result::Result<T, I3cHciError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmaError {
+    Cancelled,
     Timeout(&'static str),
     Fault(&'static str),
 }
 impl DmaError {
     pub const fn message(self) -> &'static str {
         match self {
+            Self::Cancelled => "DMA wait cancelled",
             Self::Timeout(message) | Self::Fault(message) => message,
         }
     }
@@ -50,7 +54,10 @@ impl core::fmt::Display for DmaError {
 }
 impl From<DmaError> for I3cHciError {
     fn from(error: DmaError) -> Self {
-        Self::Dma(error)
+        match error {
+            DmaError::Cancelled => Self::Cancelled,
+            other => Self::Dma(other),
+        }
     }
 }
 // Bare-metal diagnostic entry points return static messages.

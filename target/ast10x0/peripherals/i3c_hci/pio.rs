@@ -1,13 +1,14 @@
 // Licensed under the Apache-2.0 license
 // SPDX-License-Identifier: Apache-2.0
 
-//! Minimal polling PIO master path for MIPI I3C HCI.
+//! PIO transport with shared progress and selectable completion waiting.
 //!
 //! This follows the command/data/response ordering in Zephyr pio.c: queue data,
 //! queue response expectation, write command descriptor words, then process the
-//! response and trailing RX in polling mode.
+//! response and trailing RX. Polling is the default completion policy.
 
 use super::cmd::{HciCommand, HciCommandKind, HciResponse, HciTargetCommand};
+use super::completion::{CompletionMode, WaitReason};
 use super::constants;
 use super::error::{I3cHciError, Result};
 use super::irq::{IsrEvents, PioTargetIrqQueue, TargetIrqHandle, isr_events};
@@ -50,54 +51,7 @@ pub struct PioTransferPairResult {
     pub rx_len: usize,
 }
 
-pub use super::cmd::IbiStatus;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TargetResponse {
-    pub raw: u32,
-    pub status: u8,
-
-    /// true means the target received data:
-    /// controller -> target private write.
-    pub target_received: bool,
-
-    pub ccc: bool,
-    pub tid: u8,
-    pub ccc_hdr: u8,
-    pub data_len: usize,
-}
-
-impl TargetResponse {
-    #[must_use]
-    pub const fn parse(raw: u32) -> Self {
-        Self {
-            raw,
-            status: ((raw >> 28) & 0x0f) as u8,
-            target_received: ((raw >> 27) & 1) != 0,
-            ccc: ((raw >> 26) & 1) != 0,
-            tid: ((raw >> 24) & 0x03) as u8,
-            ccc_hdr: ((raw >> 16) & 0xff) as u8,
-            data_len: (raw & 0xffff) as usize,
-        }
-    }
-
-    /// Bytes deposited in the target RX FIFO/DMA chunk pool. A target-transmit
-    /// notification (including an automatic CCC read) owns no RX data, even
-    /// when its response length field is nonzero.
-    #[must_use]
-    pub const fn received_len(self) -> usize {
-        if self.target_received {
-            self.data_len
-        } else {
-            0
-        }
-    }
-
-    #[must_use]
-    pub const fn success(self) -> bool {
-        self.status == 0
-    }
-}
+pub use super::cmd::{IbiStatus, TargetResponse};
 
 /// State of a segmented IBI. No payload allocation: callers retain the same
 /// output buffer until the event completes (or the controller is reset).
@@ -200,6 +154,7 @@ pub struct I3cHciPio<'a, Y: FnMut(u32)> {
     last_target_response: Option<u32>,
     yield_us: Y,
     poll_budget: u32,
+    completion: CompletionMode,
     irq_events: Option<&'static IsrEvents>,
     target_irq: Option<TargetIrqHandle>,
     pending_irq_status: u32,
@@ -220,6 +175,7 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
             last_target_response: None,
             yield_us,
             poll_budget: 10_000,
+            completion: CompletionMode::Polling,
             irq_events: None,
             target_irq: None,
             pending_irq_status: 0,
@@ -231,6 +187,35 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
     pub const fn with_poll_budget(mut self, poll_budget: u32) -> Self {
         self.poll_budget = poll_budget;
         self
+    }
+
+    /// Select waiting independently of transport. Register the matching ISR
+    /// waiter first. with_irq_events() alone retains polling completion.
+    pub fn set_completion_mode(&mut self, completion: CompletionMode) -> Result<()> {
+        completion.validate_bus(self.regs.bus() as usize)?;
+        if !completion.is_polling() {
+            self.irq_events = isr_events(self.regs.bus() as usize);
+        }
+        self.completion = completion;
+        Ok(())
+    }
+
+    pub(crate) fn completion_mode(&self) -> CompletionMode {
+        self.completion
+    }
+
+    fn wait_signal_guard(&self) -> Option<PioWaitSignals<'a>> {
+        if self.completion.is_polling() || self.target_irq.is_some() {
+            return None;
+        }
+        let events = self.irq_events?;
+        let policy = events.quiesce_io_signals(|saved| saved | self.regs.pio_intr_signal_enable());
+        Some(PioWaitSignals {
+            regs: self.regs,
+            events,
+            policy,
+            completion: self.completion,
+        })
     }
 
     #[must_use]
@@ -284,8 +269,14 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
 
     pub fn submit_raw(&mut self, transfer: HciTransfer<'_>) -> Result<HciTransferResult> {
         let budget = self.poll_budget.saturating_add(1);
+        let completion = self.completion;
         let operation = self.begin_command(transfer)?;
-        super::completion::Polling { budget }.run(operation, I3cHciError::Timeout)
+        completion.run(
+            operation,
+            budget,
+            I3cHciError::Timeout,
+            I3cHciError::Cancelled,
+        )
     }
 
     pub(crate) fn begin_command<'operation, 'buffer>(
@@ -315,7 +306,9 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
             tx_offset: 0,
             phase: PioPhase::Tx,
         };
+        let signals = self.wait_signal_guard();
         Ok(PioCommandOperation {
+            signals,
             pio: self,
             pending,
             completed: false,
@@ -368,7 +361,9 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
                     0
                 };
                 let rx_len = self.read_rx_data(pending.transfer.rx, received)?;
-                self.rearm_pio_irqs(STAT_RESP_READY | STAT_ALL_ERRORS);
+                if self.completion.is_polling() {
+                    self.rearm_pio_irqs(STAT_RESP_READY | STAT_ALL_ERRORS);
+                }
                 Ok(Progress::Complete(HciTransferResult { response, rx_len }))
             }
         }
@@ -499,31 +494,25 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
     }
 
     pub(crate) fn target_next_event(&mut self, rx: &mut [u8]) -> Result<TargetResponse> {
-        super::completion::poll(
-            self.poll_budget.saturating_add(1),
-            || {
-                let response = self.target_poll_event(rx)?;
-                if response.is_none() {
-                    (self.yield_us)(1);
-                }
-                Ok(response)
-            },
-            I3cHciError::Timeout,
-        )
+        let completion = self.completion;
+        completion.wait_event(self.poll_budget.saturating_add(1), || {
+            let response = self.target_poll_event(rx)?;
+            if response.is_none() && completion.is_polling() {
+                (self.yield_us)(1);
+            }
+            Ok(response)
+        })
     }
 
     pub fn target_next_response(&mut self) -> Result<TargetResponse> {
-        super::completion::poll(
-            self.poll_budget.saturating_add(1),
-            || {
-                let response = self.target_poll_response()?;
-                if response.is_none() {
-                    (self.yield_us)(1);
-                }
-                Ok(response)
-            },
-            I3cHciError::Timeout,
-        )
+        let completion = self.completion;
+        completion.wait_event(self.poll_budget.saturating_add(1), || {
+            let response = self.target_poll_response()?;
+            if response.is_none() && completion.is_polling() {
+                (self.yield_us)(1);
+            }
+            Ok(response)
+        })
     }
 
     pub(crate) fn target_poll_response(&mut self) -> Result<Option<TargetResponse>> {
@@ -633,9 +622,16 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
         // Serialize policy capture/masking with the ISR. Saved subscriptions
         // matter when the ISR has already masked level-triggered PIO signals.
         let mask_signals = |saved| {
-            let core_signals = self.regs.intr_signal_enable();
+            let mask_core = |saved_core| {
+                let policy = self.regs.intr_signal_enable() | saved_core;
+                self.regs.write_intr_signal_enable(0);
+                policy
+            };
+            let core_signals = match self.irq_events {
+                Some(events) => events.quiesce_core_signals(mask_core),
+                None => mask_core(0),
+            };
             let pio_signals = self.regs.pio_intr_signal_enable() | saved;
-            self.regs.write_intr_signal_enable(0);
             self.regs.write_pio_intr_signal_enable(0);
             (core_signals, pio_signals)
         };
@@ -838,21 +834,28 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
         }
         // Bound malformed streams while giving each segment its own wait budget.
         let mut segments_left = self.poll_budget.max(1);
-        super::completion::drive(
+        let completion = self.completion;
+        completion.drive(
             self.poll_budget.max(1),
+            WaitReason::Recheck,
             || {
                 if segments_left == 0 {
                     return Err(I3cHciError::Timeout);
                 }
                 let progress = self.poll_ibi_progress(payload)?;
                 match progress {
-                    Progress::Pending => (self.yield_us)(1),
+                    Progress::Pending => {
+                        if completion.is_polling() {
+                            (self.yield_us)(1);
+                        }
+                    }
                     Progress::Advanced => segments_left -= 1,
                     Progress::Complete(_) => {}
                 }
                 Ok(progress)
             },
             I3cHciError::Timeout,
+            I3cHciError::Cancelled,
         )
     }
 
@@ -1173,19 +1176,50 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
                 self.regs.pio_intr_status()
             ));
         }
+        self.command_faulted = true;
+        let core_signals = self.irq_events.map(|events| {
+            events.quiesce_core_signals(|saved| {
+                let enabled = self.regs.intr_signal_enable();
+                self.regs
+                    .write_intr_signal_enable(enabled & !constants::INTR_HC_INTERNAL_ERR);
+                (enabled | saved) & constants::INTR_HC_INTERNAL_ERR
+            })
+        });
         self.regs.write_reset_control(mask);
         self.wait_register_clear(
             I3cHciRegisters::reset_control,
             mask,
             constants::MIPI_I3C_HCI_RESET_TIMEOUT_US,
         )?;
+        // No other commands are queued. Retire the terminal DAA fault before
+        // RESUME, preserving unrelated core notifications and all IBI evidence.
+        let ack_core = || {
+            let status = self.regs.intr_status() & constants::INTR_HC_INTERNAL_ERR;
+            self.regs.write_intr_status(status);
+            status
+        };
+        if let Some(events) = self.irq_events {
+            let _ = events.snapshot_core_status(constants::INTR_HC_INTERNAL_ERR, ack_core);
+        } else {
+            ack_core();
+        }
         self.regs.set_hc_control(constants::HC_CONTROL_RESUME);
+        self.wait_register_clear(
+            I3cHciRegisters::hc_control,
+            constants::HC_CONTROL_RESUME,
+            constants::MIPI_I3C_HCI_RESET_TIMEOUT_US,
+        )?;
+        if let Some(saved) = core_signals {
+            self.regs
+                .write_intr_signal_enable(self.regs.intr_signal_enable() | saved);
+        }
         if let Some(trace) = self.trace {
             trace(format_args!(
                 "DAA end recovery: queues reset; RESUME requested; HC_CONTROL=0x{:08x}",
                 self.regs.hc_control()
             ));
         }
+        self.command_faulted = false;
         Ok(())
     }
 
@@ -1343,17 +1377,20 @@ fn drain_fifo(
 
 impl<Y: FnMut(u32)> I3cHciPio<'_, Y> {
     fn wait_status(&mut self, mask: u32) -> Result<()> {
-        let result = super::completion::poll(
-            self.poll_budget.saturating_add(1),
-            || {
-                if self.try_status(mask)? {
-                    return Ok(Some(()));
-                }
+        let completion = self.completion;
+        let signals = self.wait_signal_guard();
+        let result = completion.wait_event(self.poll_budget.saturating_add(1), || {
+            if let Some(signals) = &signals {
+                signals.arm(mask);
+            }
+            if self.try_status(mask)? {
+                return Ok(Some(()));
+            }
+            if completion.is_polling() {
                 (self.yield_us)(1);
-                Ok(None)
-            },
-            I3cHciError::Timeout,
-        );
+            }
+            Ok(None)
+        });
         if result == Err(I3cHciError::Timeout) {
             if let Some(trace) = self.trace {
                 trace(format_args!(
@@ -1374,18 +1411,21 @@ impl<Y: FnMut(u32)> I3cHciPio<'_, Y> {
         mask: u32,
         budget: u32,
     ) -> Result<()> {
-        super::completion::poll(
-            budget.saturating_add(1),
-            || {
-                if read(self.regs) & mask == 0 {
-                    return Ok(Some(()));
-                }
+        let completion = self.completion;
+        completion.wait_event(budget.saturating_add(1), || {
+            if read(self.regs) & mask == 0 {
+                return Ok(Some(()));
+            }
+            if completion.is_polling() {
                 (self.yield_us)(1);
-                Ok(None)
-            },
-            I3cHciError::Timeout,
-        )
+            }
+            Ok(None)
+        })
     }
+    pub(crate) fn poll_yield(&mut self) {
+        (self.yield_us)(1);
+    }
+
     pub(crate) fn poll_budget(&self) -> u32 {
         self.poll_budget
     }
@@ -1418,6 +1458,7 @@ struct PioCommand<'a> {
 
 pub(crate) struct PioCommandOperation<'operation, 'regs, 'buffer, Y: FnMut(u32)> {
     pio: &'operation mut I3cHciPio<'regs, Y>,
+    signals: Option<PioWaitSignals<'regs>>,
     pending: PioCommand<'buffer>,
     completed: bool,
 }
@@ -1430,6 +1471,17 @@ impl<Y: FnMut(u32)> super::completion::Operation for PioCommandOperation<'_, '_,
             self.completed = true;
         }
         Ok(progress)
+    }
+    fn prepare_wait(&mut self) -> WaitReason {
+        let Some(signals) = &self.signals else {
+            return WaitReason::Recheck;
+        };
+        signals.arm(match self.pending.phase {
+            PioPhase::Tx => STAT_TX_THLD,
+            PioPhase::Command => STAT_CMD_QUEUE_READY,
+            PioPhase::Response => STAT_RESP_READY,
+        });
+        WaitReason::Interrupt
     }
     fn on_poll_pending(&mut self) {
         (self.pio.yield_us)(1);
@@ -1454,10 +1506,47 @@ impl<Y: FnMut(u32)> I3cHciPio<'_, Y> {
     }
 
     fn require_command_ready(&self) -> Result<()> {
+        self.completion.check_active()?;
         if self.command_faulted {
             Err(I3cHciError::RecoveryRequired)
         } else {
             Ok(())
         }
+    }
+}
+
+// Scope temporary controller FIFO-ready IRQs to the wait. CMD/TX readiness is
+// normally asserted while idle, so leaving these enabled causes an IRQ storm.
+// Target drain ISR subscriptions are never replaced by this guard.
+struct PioWaitSignals<'a> {
+    regs: &'a I3cHciRegisters,
+    events: &'static IsrEvents,
+    policy: u32,
+    completion: CompletionMode,
+}
+impl PioWaitSignals<'_> {
+    fn arm(&self, source: u32) {
+        self.events.quiesce_io_signals(|_| {
+            let mask = source | STAT_ALL_ERRORS;
+            self.regs
+                .write_pio_intr_status_enable(self.regs.pio_intr_status_enable() | mask);
+            self.regs.write_pio_intr_signal_enable(mask);
+        });
+    }
+}
+impl Drop for PioWaitSignals<'_> {
+    fn drop(&mut self) {
+        // A new registration owns its own policy. Never re-enable an old one.
+        critical_section::with(|_| {
+            if self
+                .completion
+                .validate_bus(self.regs.bus() as usize)
+                .is_ok()
+            {
+                self.events.quiesce_io_signals(|_| {
+                    self.regs.write_pio_intr_signal_enable(self.policy);
+                });
+            }
+        });
     }
 }

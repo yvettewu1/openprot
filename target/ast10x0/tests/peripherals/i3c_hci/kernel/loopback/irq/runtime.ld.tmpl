@@ -1,0 +1,98 @@
+/* Licensed under the Apache-2.0 license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Complete SRAM image: Boot -> cortex-m-rt Reset -> pw_kernel.
+ * .data is stored in the binary at its LMA and copied by Reset to RAM.
+ * The existing bare-metal linker script and startup remain unchanged.
+ */
+ENTRY(Boot)
+EXTERN(Reset __EXCEPTIONS DefaultHandler HardFaultTrampoline PW_KERNEL_INTERRUPT_TABLE_ARRAY)
+
+MEMORY {
+    VECTORS (rx) : ORIGIN = {{arch.vector_table_start_address | hex}},
+                   LENGTH = {{arch.vector_table_size_bytes}}
+    CODE (rx) : ORIGIN = {{kernel.flash_start_address | hex}},
+                LENGTH = {{kernel.flash_size_bytes}}
+    RAM (rwx) : ORIGIN = {{kernel.ram_start_address | hex}},
+                LENGTH = {{kernel.ram_size_bytes}}
+    DMA (rw) : ORIGIN = 0x000a0000, LENGTH = 128K
+}
+SECTIONS {
+    .vector_table : ALIGN(2048) {
+        /* VTOR points to the initial SP, not the reset-vector word at +4. */
+        pw_boot_vector_table_addr = .;
+        __vector_table = .;
+        LONG(pw_boot_stack_high_addr);
+        LONG(Boot);
+        KEEP(*(.vector_table.exceptions))
+        __external_vectors = .;
+        KEEP(*(.vector_table.interrupts))
+    } > VECTORS
+    .text : ALIGN(4) {
+        KEEP(*(.text.Boot))
+        *(.PreResetTrampoline .Reset .HardFaultTrampoline .HardFault.*)
+        *(.text .text.* .rodata .rodata.*)
+        . = ALIGN(4);
+        __preinit_array_start = .;
+        KEEP(*(.preinit_array*))
+        __preinit_array_end = .;
+        __init_array_start = .;
+        KEEP(*(SORT(.init_array.*)))
+        KEEP(*(.init_array))
+        __init_array_end = .;
+        __fini_array_start = .;
+        KEEP(*(SORT(.fini_array.*)))
+        KEEP(*(.fini_array))
+        __fini_array_end = .;
+    } > CODE
+    .ARM.exidx : ALIGN(4) {
+        __exidx_start = .;
+        *(.ARM.exidx*)
+        __exidx_end = .;
+    } > CODE
+    .data : ALIGN(4) {
+        __sdata = .;
+        *(.data .data.*)
+        . = ALIGN(4);
+        __edata = .;
+    } > RAM AT> CODE
+    __sidata = LOADADDR(.data);
+    .bss (NOLOAD) : ALIGN(4) {
+        __sbss = .;
+        *(.bss .bss.* COMMON)
+        . = ALIGN(4);
+        __ebss = .;
+    } > RAM
+    .dma_nc (NOLOAD) : ALIGN(64) {
+        __dma_nc_start = .;
+        KEEP(*(.dma_nc .dma_nc.*))
+        *(.ram_nc .ram_nc.*)
+        . = ALIGN(64);
+        __dma_nc_end = .;
+    } > DMA
+    /DISCARD/ : { *(.vector_table.reset_vector) *(.eh_frame*) }
+}
+pw_boot_stack_high_addr = ORIGIN(RAM) + LENGTH(RAM);
+pw_boot_stack_low_addr = pw_boot_stack_high_addr - 16K;
+_stack_start = pw_boot_stack_high_addr;
+_stack_end = pw_boot_stack_low_addr;
+PROVIDE(__pre_init = DefaultPreInit);
+PROVIDE(DefaultHandler = DefaultHandler_);
+PROVIDE(NonMaskableInt = DefaultHandler);
+PROVIDE(MemoryManagement = DefaultHandler);
+PROVIDE(BusFault = DefaultHandler);
+PROVIDE(UsageFault = DefaultHandler);
+PROVIDE(SecureFault = DefaultHandler);
+PROVIDE(SVCall = DefaultHandler);
+PROVIDE(DebugMonitor = DefaultHandler);
+PROVIDE(PendSV = DefaultHandler);
+PROVIDE(SysTick = DefaultHandler);
+PROVIDE(HardFault = HardFault_);
+PROVIDE(end = __ebss);
+ASSERT(pw_boot_vector_table_addr == 0, "Raw image must start at SRAM address zero")
+ASSERT(__external_vectors == 0x40, "Cortex-M core exception table must contain 14 entries")
+ASSERT(SIZEOF(.vector_table) <= LENGTH(VECTORS), "IRQ vectors overlap kernel code")
+ASSERT(__ebss <= pw_boot_stack_low_addr, "Kernel data overlaps the boot stack")
+ASSERT(__dma_nc_end <= ORIGIN(DMA) + LENGTH(DMA), "DMA storage exceeds reserved SRAM")
+
+{% include "pigweed_linker_sections.ld.jinja" %}

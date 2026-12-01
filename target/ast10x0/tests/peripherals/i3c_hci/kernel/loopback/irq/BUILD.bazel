@@ -1,0 +1,141 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+load("@pigweed//pw_build:merge_flags.bzl", "flags_from_dict")
+load("@pigweed//pw_kernel:flags.bzl", "KERNEL_DEVICE_COMMON_FLAGS")
+load("@pigweed//pw_kernel/tooling:system_image.bzl", "system_image")
+load("@pigweed//pw_kernel/tooling:target_codegen.bzl", "target_codegen")
+load("@pigweed//pw_kernel/tooling:target_linker_script.bzl", "target_linker_script")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
+load("//target/ast10x0:defs.bzl", "TARGET_COMPATIBLE_WITH")
+
+package(default_visibility = [":__subpackages__"])
+
+# Keep this isolated from the existing AST1060 kernel and bare-metal images.
+platform(
+    name = "ast1040",
+    parents = ["//target/ast10x0"],
+    flags = flags_from_dict(KERNEL_DEVICE_COMMON_FLAGS | {
+        "@pigweed//pw_kernel/config:kernel_config": "//target/ast10x0/tests/peripherals/i3c_hci/kernel/loopback/irq:config",
+        "@pigweed//pw_kernel/subsys/console:console_backend": "//target/ast10x0/tests/peripherals/i3c_hci/kernel/loopback/irq:console",
+        "@pigweed//pw_log/rust:pw_log_backend": "@pigweed//pw_kernel:log_backend_basic",
+    }),
+)
+
+bool_flag(
+    name = "controller_pio",
+    build_setting_default = False,
+)
+
+bool_flag(
+    name = "target_dma",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "controller_pio_enabled",
+    flag_values = {":controller_pio": "true"},
+)
+
+config_setting(
+    name = "target_dma_enabled",
+    flag_values = {":target_dma": "true"},
+)
+
+system_image(
+    name = "irq",
+    kernel = ":target",
+    platform = ":ast1040",
+    userspace = False,
+    tags = ["hardware", "kernel", "manual"],
+)
+
+filegroup(
+    name = "system_config",
+    srcs = ["system.json5"],
+)
+
+target_codegen(
+    name = "codegen",
+    arch = "@pigweed//pw_kernel/arch/arm_cortex_m:arch_arm_cortex_m",
+    system_config = ":system_config",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+)
+
+target_linker_script(
+    name = "linker_script",
+    system_config = ":system_config",
+    template = "runtime.ld.tmpl",
+    tags = ["hardware", "kernel", "manual"],
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+)
+
+rust_library(
+    name = "config",
+    srcs = ["config.rs"],
+    crate_name = "kernel_config",
+    edition = "2024",
+    tags = ["kernel"],
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = ["@pigweed//pw_kernel/config:kernel_config_interface"],
+)
+
+rust_library(
+    name = "console",
+    srcs = ["console.rs"],
+    crate_name = "console_backend",
+    edition = "2024",
+    tags = ["kernel"],
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//target/ast10x0/tests/peripherals/i3c_hci/bare_metal:runtime_kernel",
+        "@pigweed//pw_status/rust:pw_status",
+    ],
+)
+
+rust_library(
+    name = "entry",
+    srcs = ["entry.rs"],
+    edition = "2024",
+    tags = ["kernel"],
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//target/ast10x0/tests/peripherals/i3c_hci/bare_metal:runtime_kernel",
+        "@ast1080_pac",
+        "@pigweed//pw_kernel/arch/arm_cortex_m:arch_arm_cortex_m",
+        "@pigweed//pw_kernel/kernel",
+        "@rust_crates//:cortex-m",
+        "@rust_crates//:cortex-m-rt",
+    ],
+)
+
+rust_binary(
+    name = "target",
+    srcs = ["target.rs"],
+    edition = "2024",
+    crate_features = select({
+        ":controller_pio_enabled": ["controller-pio"],
+        "//conditions:default": [],
+    }) + select({
+        ":target_dma_enabled": ["target-dma"],
+        "//conditions:default": [],
+    }),
+    tags = ["hardware", "kernel", "manual"],
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":codegen",
+        ":entry",
+        ":linker_script",
+        "//target/ast10x0/backend/i3c_hci",
+        "//target/ast10x0/peripherals:i3c_hci",
+        "//target/ast10x0/tests/peripherals/i3c_hci/bare_metal:runtime_kernel",
+        "@pigweed//pw_kernel/arch/arm_cortex_m:arch_arm_cortex_m",
+        "@pigweed//pw_kernel/kernel",
+        "@pigweed//pw_kernel/subsys/console:console_backend",
+        "@pigweed//pw_kernel/syscall:exit_status",
+        "@pigweed//pw_kernel/target:target_common",
+        "@pigweed//pw_status/rust:pw_status",
+        "@rust_crates//:cortex-m",
+    ],
+)

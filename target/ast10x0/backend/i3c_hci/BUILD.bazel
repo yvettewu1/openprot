@@ -1,0 +1,21 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//target/ast10x0:defs.bzl", "TARGET_COMPATIBLE_WITH")
+
+rust_library(
+    name = "i3c_hci",
+    srcs = ["completion.rs"],
+    crate_name = "ast10x0_i3c_hci_kernel",
+    edition = "2024",
+    tags = ["kernel"],
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    visibility = ["//target/ast10x0:__subpackages__"],
+    deps = [
+        "//target/ast10x0/peripherals:i3c_hci",
+        "@pigweed//pw_kernel/kernel",
+        "@pigweed//pw_status/rust:pw_status",
+        "@pigweed//pw_time/rust:pw_time_core",
+    ],
+)

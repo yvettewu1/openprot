@@ -1,7 +1,9 @@
 // Licensed under the Apache-2.0 license
 // SPDX-License-Identifier: Apache-2.0
 //! Public I3C contracts. Transport, descriptors and DAT allocation stay in the driver.
-//! Public transfers are synchronous polling adapters today. IRQ/task scheduling\n//! can drive the internal operation interface when Pigweed integration is added.
+//! Synchronous transfers use a selectable completion policy. Polling remains
+//! available; interrupt waits are supplied by the runtime without a kernel
+//! dependency here. poll_event is always nonblocking.
 use super::error::Result;
 
 /// Device identity exposed to applications. DAT placement stays in the driver.
@@ -30,6 +32,11 @@ pub enum ControllerEvent {
 /// Small application surface; no DAT indices, ring pointers or descriptors.
 /// Discovery adds devices without discarding existing assignments.
 pub trait I3cController {
+    /// Configure after ISR registration; transport and command encoding are unchanged.
+    fn set_completion_mode(&mut self, mode: super::completion::CompletionMode) -> Result<()>;
+    /// Wait using the selected policy. On timeout/cancellation a segmented PIO
+    /// IBI may remain partial: keep this buffer or finish discard_partial_ibi().
+    fn wait_event(&mut self, payload: &mut [u8]) -> Result<ControllerEvent>;
     fn discover(&mut self) -> Result<usize>;
     fn device_by_pid(&self, pid: u64) -> Option<I3cDevice>;
     fn device_by_address(&self, address: u8) -> Option<I3cDevice>;
@@ -94,6 +101,10 @@ pub enum TargetEvent {
 /// submission. Continue poll_event in deferred context to finish recovery and
 /// receive cancellation; do not wait only for an IRQ while signaling is masked.
 pub trait I3cTarget {
+    fn set_completion_mode(&mut self, mode: super::completion::CompletionMode) -> Result<()>;
+    /// Wait for one event using the selected completion policy. A cancelled wait
+    /// does not cancel already queued target TX/IBI; drain events or shut down.
+    fn wait_event(&mut self, data: &mut [u8]) -> Result<TargetEvent>;
     fn address(&self) -> Option<u8>;
     /// Current hardware SIR state established by ENEC/DISEC.
     fn ibi_enabled(&self) -> bool;
