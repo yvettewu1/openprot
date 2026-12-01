@@ -5,7 +5,7 @@
 
 //! Minimal AST10x0 SCU pinctrl crate for small firmware tests.
 
-#[path = "scu/registers.rs"]
+#[path = "scu/ast1080/registers.rs"]
 pub mod registers;
 
 pub use registers::ScuRegisters;
