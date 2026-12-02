@@ -143,3 +143,6 @@ filegroup(
     srcs = ["target.ld.jinja"],
     visibility = [":__subpackages__"],
 )
+
+# Shared RISC-V entry/vector source; AST1040 supplies its own kernel config.
+exports_files(["entry.rs"], visibility = [":__subpackages__"])

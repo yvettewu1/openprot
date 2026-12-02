@@ -62,6 +62,7 @@ rust_library(
         "i3c_hci/dma.rs",
         "i3c_hci/dma_memory.rs",
         "i3c_hci/completion.rs",
+        "i3c_hci/cpu.rs",
         "i3c_hci/transport.rs",
         "i3c_hci/aspeed.rs",
         "i3c_hci/diagnostics.rs",
@@ -202,8 +203,8 @@ config_setting(
     values = {"compilation_mode": "fastbuild"},
 )
 
-rust_library(
-    name = "i3c_hci",
+filegroup(
+    name = "i3c_hci_sources",
     srcs = [
         "i3c_hci_crate.rs",
         "i3c_hci/api.rs",
@@ -217,6 +218,7 @@ rust_library(
         "i3c_hci/dma.rs",
         "i3c_hci/dma_memory.rs",
         "i3c_hci/completion.rs",
+        "i3c_hci/cpu.rs",
         "i3c_hci/transport.rs",
         "i3c_hci/aspeed.rs",
         "i3c_hci/diagnostics.rs",
@@ -230,6 +232,13 @@ rust_library(
         "i3c_hci/target.rs",
         "i3c_hci/types.rs",
     ],
+)
+
+exports_files(["i3c_hci_crate.rs"])
+
+rust_library(
+    name = "i3c_hci",
+    srcs = [":i3c_hci_sources"],
     crate_name = "ast10x0_i3c_hci",
     crate_root = "i3c_hci_crate.rs",
     edition = "2024",
@@ -270,6 +279,7 @@ filegroup(
     srcs = [
         "i3c_hci/cmd.rs",
         "i3c_hci/completion.rs",
+        "i3c_hci/cpu.rs",
         "i3c_hci/constants.rs",
         "i3c_hci/error.rs",
         "i3c_hci/pio.rs",

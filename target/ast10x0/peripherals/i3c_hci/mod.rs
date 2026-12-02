@@ -16,6 +16,7 @@ mod completion;
 pub mod config;
 pub mod constants;
 mod core;
+mod cpu;
 pub mod daa;
 pub mod dat;
 pub mod dct;

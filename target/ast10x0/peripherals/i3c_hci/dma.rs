@@ -8,7 +8,6 @@ use super::core::{CommandDescriptor, HciSections, I3cHciCore};
 use super::error::{DmaError, I3cHciError, Result};
 use super::master::{HciTransfer, HciTransferResult, validate_transfer};
 use super::registers::I3cHciRegisters;
-use core::arch::asm;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
 #[path = "dma_memory.rs"]
@@ -384,9 +383,7 @@ impl Ring {
         if ring.regs.dma_ring_operation2() & 0xff != 0 {
             return Err(DmaError::Fault("hardware dequeue pointer is not reset"));
         }
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
         ring.memory.arm();
         ring.active.set(true);
         regs.clear_hc_control(HC_CONTROL_PIO_MODE);
@@ -647,9 +644,7 @@ impl Ring {
         // Clear only sampled stale command events; preserve IBI notifications.
         let stale = self.event_status() & (COMPLETE | DMA_ERRORS);
         self.ack_events(stale);
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
         self.publish_commands(end);
 
         let pending = PendingDaa {
@@ -674,9 +669,7 @@ impl Ring {
         const COMPLETE: u32 = 1 << 11;
         const ERROR: u32 = 1 << 9;
         let intr = self.event_status();
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
         let deq = (self.regs.dma_ring_operation2() & 0xff) as usize;
         if deq >= ENTRIES {
             return Err(I3cHciError::InvalidArgs);
@@ -748,9 +741,7 @@ impl Ring {
                 return Err(I3cHciError::InvalidArgs);
             }
             self.ack_events(self.event_status() & (COMPLETE | DMA_ERRORS));
-            unsafe {
-                asm!("dsb sy", options(nostack, preserves_flags));
-            }
+            super::cpu::io_barrier();
             self.regs.write_dma_ring_operation1(
                 (self.regs.dma_ring_operation1() & !0xffff)
                     | stopped as u32
@@ -769,9 +760,7 @@ impl Ring {
         self.ack_events(intr & (COMPLETE | DMA_ERRORS));
         self.wait_aspeed_dma_idle(self.completion)
             .map_err(I3cHciError::from)?;
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
         let second_response = HciResponse::parse(second_raw);
         if second_response.tid != second.tid() || first_response.data_len != rx.len() {
             return Err(I3cHciError::InvalidArgs);
@@ -1052,9 +1041,7 @@ impl Ring {
         // Only stale command events belong to submission; preserve IBI evidence.
         let stale = self.event_status() & (DMA_ERRORS | (1 << 11));
         self.ack_events(stale);
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
         self.dump_dma_state("BEFORE SUBMIT");
         let next = (slot + 1) % ENTRIES;
         self.publish_commands(next);
@@ -1089,9 +1076,7 @@ impl Ring {
 
     fn try_response_visible(&self, pending: &PendingCommand) -> Option<u32> {
         // Dequeue advancement does not guarantee SRAM writeback is visible.
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
         let raw = unsafe { read_volatile(self.response_ptr(pending.slot)) };
         (raw != u32::MAX).then_some(raw)
     }
@@ -1101,9 +1086,7 @@ impl Ring {
         const TRANSFER_ERROR: u32 = 1 << 9;
         let ack = intr & (TRANSFER_COMPLETION | DMA_ERRORS);
         self.ack_events(ack);
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
         if let Some(trace) = self.trace {
             trace(format_args!(
                 "DMA completion ACK: captured={:08x} ack={:08x} remaining={:08x}",
@@ -1195,9 +1178,7 @@ impl Ring {
         if enq == self.ibi.ibi_deq {
             return Ok(None);
         }
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
         // Collect a complete sequence, as in Linux hci_dma_process_ibi().
         let mut idx = self.ibi.ibi_deq;
         let mut total_chunks = 0usize;
@@ -1278,9 +1259,7 @@ impl Ring {
         let copy_len = if bad || oversized { 0 } else { size };
         self.copy_ibi_data(&mut output[..copy_len]);
         // Complete payload reads before returning ownership to hardware.
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
         // Reclaim even discarded complete events, preserving command pointers.
         self.advance_ibi_status(idx, total_chunks);
         if bad {
@@ -1341,10 +1320,12 @@ impl Ring {
         // Data buffer descriptor: IOC (bit 30) and length (bits 21:0).
         let words = [command_word, (1u32 << 30) | data.len() as u32, addr, 0];
         self.write_command(slot, &words);
+        // SAFETY: this validated slot belongs to the live DMA memory claim;
+        // software initializes its response before publishing the command.
         unsafe {
             write_volatile(resp, 0xffff_ffff);
-            asm!("dsb sy", options(nostack, preserves_flags));
         }
+        super::cpu::io_barrier();
         self.publish_commands(next);
         self.commands.target_queued[slot] = Some(((command_word >> 3) & 0x03) as u8);
         self.commands.next = next;
@@ -1421,9 +1402,7 @@ impl Ring {
             return Ok(None);
         }
 
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
 
         // Process one target response descriptor per call.
         let idx = self.ibi.ibi_deq;
@@ -1472,9 +1451,7 @@ impl Ring {
         self.copy_ibi_data(&mut output[..len]);
 
         // Finish reading DMA memory before returning ownership.
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
 
         let next = (idx + 1) % IBI_STATUS_RING_ENTRIES;
 
@@ -1538,9 +1515,7 @@ impl Ring {
             return Ok(None);
         }
 
-        unsafe {
-            asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
 
         let ptr = self.response_ptr(slot);
 

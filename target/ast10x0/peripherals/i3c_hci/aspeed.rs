@@ -44,9 +44,7 @@ impl I3cHciRegisters {
         if let Some(pullup) = timing.pullup {
             self.write_phy_timing_word(0x004, pullup)?;
         }
-        unsafe {
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        super::cpu::io_barrier();
         Ok(())
     }
 

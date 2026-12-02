@@ -19,6 +19,8 @@ mod cmd;
 mod completion;
 #[path = "../../../../../peripherals/i3c_hci/constants.rs"]
 mod constants;
+#[path = "../../../../../peripherals/i3c_hci/cpu.rs"]
+mod cpu;
 #[path = "../../../../../peripherals/i3c_hci/error.rs"]
 mod error;
 #[path = "../../../../../peripherals/i3c_hci/pio.rs"]

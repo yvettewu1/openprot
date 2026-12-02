@@ -163,6 +163,19 @@ impl BusConfig {
 pub const CONTROLLER_BUS: u8 = 0;
 pub const TARGET_BUS: u8 = 1;
 
+// Only the standalone SSMCU polling library enables this feature. CM4 keeps
+// its existing defaults and DMA reservations; SSMCU DMA mapping is not assumed.
+const BOARD_IO_MODE: IoMode = if cfg!(feature = "ssmcu-pio") {
+    IoMode::Pio
+} else {
+    IoMode::Dma
+};
+const BOARD_DMA_PAYLOAD_BYTES: usize = if cfg!(feature = "ssmcu-pio") {
+    0
+} else {
+    48 * 1024
+};
+
 /// Board roles, identities, timing and reserved transport resources.
 /// Firmware engineers edit this table for their board/application. Slots 2..7
 /// are disabled by default; unused/unavailable hardware must stay disabled.
@@ -171,8 +184,8 @@ pub const BUSES: [BusConfig; MAX_BUSES] = {
     buses[CONTROLLER_BUS as usize] = BusConfig {
         enabled: true,
         role: BusRole::Controller { dynamic_addr: 8 },
-        io_mode: IoMode::Dma,
-        dma_payload_bytes: 48 * 1024,
+        io_mode: BOARD_IO_MODE,
+        dma_payload_bytes: BOARD_DMA_PAYLOAD_BYTES,
         ..BusConfig::disabled()
     };
     buses[TARGET_BUS as usize] = BusConfig {
@@ -185,8 +198,8 @@ pub const BUSES: [BusConfig; MAX_BUSES] = {
                 static_addr: None,
             },
         },
-        io_mode: IoMode::Dma,
-        dma_payload_bytes: 48 * 1024,
+        io_mode: BOARD_IO_MODE,
+        dma_payload_bytes: BOARD_DMA_PAYLOAD_BYTES,
         ..BusConfig::disabled()
     };
     buses

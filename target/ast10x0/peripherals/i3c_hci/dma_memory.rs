@@ -4,13 +4,10 @@
 use super::super::config::{
     BUSES, DMA_INSTANCE_COUNT, DMA_TOTAL_PAYLOAD_BYTES, dma_index, dma_payload_offset,
 };
+use super::super::cpu::AtomicU32;
 use super::DmaError;
 use super::{DmaResult, ENTRIES, IBI_CHUNK_POOL_SIZE, IBI_CHUNK_SIZE, IBI_STATUS_RING_ENTRIES};
-use core::{
-    cell::Cell,
-    ptr::addr_of_mut,
-    sync::atomic::{AtomicU32, Ordering},
-};
+use core::{cell::Cell, ptr::addr_of_mut, sync::atomic::Ordering};
 // PAC exposes all three hardware structure-size fields as u8 byte counts.
 // Reserve the entire representable range rounded to a DWORD. Slot indexing
 // still uses the actual reported stride, never this static capacity.

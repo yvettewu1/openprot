@@ -1,0 +1,136 @@
+/*
+ * Licensed under the Apache-2.0 license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * SSMCU SRAM image. Keep mutable data out of the executable SRAM partition.
+ * The loader/manifest must use the same 256 KiB executable-region boundary.
+ * Last 4 KiB of SRAM and the ROM handoff in DCCM are not used by this image.
+ */
+OUTPUT_ARCH(riscv)
+ENTRY(_start)
+
+MEMORY {
+  CODE(rx) : ORIGIN = {{ kernel.flash_start_address | hex }},
+             LENGTH = {{ kernel.flash_size_bytes }}
+  DATA(rw) : ORIGIN = {{ kernel.ram_start_address | hex }},
+             LENGTH = {{ kernel.ram_size_bytes }}
+}
+
+SECTIONS {
+  .code : ALIGN(4) {
+    _code_start = .;
+    KEEP(*(.init))
+    KEEP(*(.init.rust))
+    *(.text .text.* .trap .trap.*)
+    *(.rodata .rodata.* .srodata .srodata.*)
+    . = ALIGN(4);
+    PROVIDE_HIDDEN(__preinit_array_start = .);
+    KEEP(*(.preinit_array*))
+    PROVIDE_HIDDEN(__preinit_array_end = .);
+    PROVIDE_HIDDEN(__init_array_start = .);
+    KEEP(*(SORT(.init_array.*)))
+    KEEP(*(.init_array*))
+    PROVIDE_HIDDEN(__init_array_end = .);
+    PROVIDE_HIDDEN(__fini_array_start = .);
+    KEEP(*(SORT(.fini_array.*)))
+    KEEP(*(.fini_array*))
+    PROVIDE_HIDDEN(__fini_array_end = .);
+    . = ALIGN(4);
+    _code_end = .;
+  } > CODE
+
+  .data : ALIGN(8) {
+    _sdata = .;
+    PROVIDE(__global_pointer$ = . + 0x800);
+    *(.data .data.* .sdata .sdata.*)
+    . = ALIGN(8);
+    _edata = .;
+  } > DATA AT > CODE
+  _sidata = LOADADDR(.data);
+  _kernel_end = LOADADDR(.data) + SIZEOF(.data);
+
+  .bss (NOLOAD) : ALIGN(8) {
+    _sbss = .;
+    *(.bss .bss.* .sbss .sbss.* COMMON)
+    . = ALIGN(64);
+    /* No DMA resources are configured by the ssmcu-pio driver library.
+       Keep zero-sized/unused pool sections with BSS rather than in the image. */
+    *(.dma_nc .dma_nc.*)
+    . = ALIGN(8);
+    _ebss = .;
+  } > DATA
+
+  .stack (NOLOAD) : ALIGN(16) {
+    _stack_bottom = .;
+    . = ORIGIN(DATA) + LENGTH(DATA);
+    _stack_start = .;
+  } > DATA
+  ASSERT(_stack_start - _stack_bottom >= 8K, "SSMCU startup stack has less than 8 KiB")
+
+  /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note .note.*) }
+}
+
+ASSERT(ORIGIN(CODE) == 0x21c00000, "AST1040 SSMCU entry must be in MCU SRAM")
+ASSERT(ORIGIN(DATA) == 0x21c40000, "SSMCU executable/data split must match the loader")
+ASSERT(ORIGIN(DATA) + LENGTH(DATA) <= 0x21c7f000, "SSMCU SRAM reservation overlap")
+
+REGION_ALIAS("REGION_TEXT", CODE);
+REGION_ALIAS("REGION_RODATA", CODE);
+REGION_ALIAS("REGION_DATA", DATA);
+REGION_ALIAS("REGION_BSS", DATA);
+REGION_ALIAS("REGION_HEAP", DATA);
+REGION_ALIAS("REGION_STACK", DATA);
+
+_stext = ORIGIN(CODE);
+_ram_start = ORIGIN(DATA);
+_ram_end = ORIGIN(DATA) + LENGTH(DATA);
+_max_hart_id = 0;
+_hart_stack_size = 8K;
+_heap_size = 0;
+_sheap = _ebss;
+_eheap = _ebss;
+
+_pw_static_init_flash_start = _sidata;
+_pw_static_init_ram_start = _sdata;
+_pw_static_init_ram_end = _edata;
+_pw_zero_init_ram_start = _sbss;
+_pw_zero_init_ram_end = _ebss;
+pw_boot_stack_low_addr = _stack_bottom;
+pw_boot_stack_high_addr = _stack_start;
+pw_boot_heap_low_addr = _sheap;
+pw_boot_heap_high_addr = _eheap;
+
+PROVIDE(InstructionMisaligned = ExceptionHandler);
+PROVIDE(InstructionFault = ExceptionHandler);
+PROVIDE(IllegalInstruction = ExceptionHandler);
+PROVIDE(Breakpoint = ExceptionHandler);
+PROVIDE(LoadMisaligned = ExceptionHandler);
+PROVIDE(LoadFault = ExceptionHandler);
+PROVIDE(StoreMisaligned = ExceptionHandler);
+PROVIDE(StoreFault = ExceptionHandler);
+PROVIDE(UserEnvCall = ExceptionHandler);
+PROVIDE(SupervisorEnvCall = ExceptionHandler);
+PROVIDE(MachineEnvCall = ExceptionHandler);
+PROVIDE(InstructionPageFault = ExceptionHandler);
+PROVIDE(LoadPageFault = ExceptionHandler);
+PROVIDE(StorePageFault = ExceptionHandler);
+PROVIDE(SupervisorSoft = DefaultHandler);
+PROVIDE(MachineSoft = DefaultHandler);
+PROVIDE(SupervisorTimer = DefaultHandler);
+PROVIDE(MachineTimer = DefaultHandler);
+PROVIDE(MachineTimer = DefaultHandler);
+PROVIDE(SupervisorExternal = DefaultHandler);
+PROVIDE(MachineExternal = DefaultHandler);
+PROVIDE(DefaultHandler = DefaultInterruptHandler);
+PROVIDE(ExceptionHandler = DefaultExceptionHandler);
+PROVIDE(__pre_init = default_pre_init);
+PROVIDE(_setup_interrupts = default_setup_interrupts);
+PROVIDE(_mp_hook = default_mp_hook);
+PROVIDE(_start_trap = default_start_trap);
+
+pw_bloat_config_memory_region_FLASH_start = ORIGIN(CODE);
+pw_bloat_config_memory_region_FLASH_end = ORIGIN(CODE) + LENGTH(CODE);
+pw_bloat_config_memory_region_RAM_start = ORIGIN(DATA);
+pw_bloat_config_memory_region_RAM_end = ORIGIN(DATA) + LENGTH(DATA);
+
+{% include "pigweed_linker_sections.ld.jinja" %}

@@ -1,0 +1,120 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@pigweed//pw_build:merge_flags.bzl", "flags_from_dict")
+load("@pigweed//pw_kernel:flags.bzl", "KERNEL_DEVICE_COMMON_FLAGS")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load(":defs.bzl", "TARGET_COMPATIBLE_WITH", "pac_required")
+
+package(default_visibility = [":__subpackages__"])
+
+constraint_setting(name = "ssmcu_board")
+
+constraint_value(
+    name = "ssmcu",
+    constraint_setting = ":ssmcu_board",
+)
+
+# Keep the existing emulator, FPGA, silicon and CM4 configurations unchanged.
+platform(
+    name = "ast1040",
+    parents = ["//target/veer"],
+    constraint_values = [":ssmcu"],
+    flags = flags_from_dict(KERNEL_DEVICE_COMMON_FLAGS | {
+        "@pigweed//pw_kernel/arch/riscv:veer_pic": True,
+        "@pigweed//pw_kernel/config:kernel_config": "//target/veer/ast1040:config",
+        "@pigweed//pw_kernel/subsys/console:console_backend": "//target/veer/ast1040:console",
+        "@pigweed//pw_log/rust:pw_log_backend": "@pigweed//pw_kernel:log_backend_basic",
+    }),
+)
+
+# The engineer supplies the branch/commit with SSMCU addresses. Fail at analysis
+# rather than silently using the CM4 PAC or inventing a repository revision.
+pac_required(
+    name = "pac_not_selected",
+    tags = ["manual"],
+)
+
+label_flag(
+    name = "pac",
+    build_setting_default = ":pac_not_selected",
+)
+
+rust_library(
+    name = "config",
+    srcs = ["config.rs"],
+    crate_name = "kernel_config",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        "@pigweed//pw_kernel/config:kernel_config_interface",
+        "@pigweed//pw_kernel/lib/memory_config",
+    ],
+)
+
+rust_library(
+    name = "registers",
+    srcs = ["registers.rs"],
+    crate_name = "ssmcu_board",
+    edition = "2024",
+    aliases = {":pac": "device"},
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":pac",
+        "@rust_crates//:critical-section",
+    ],
+)
+
+rust_library(
+    name = "console",
+    srcs = ["console.rs"],
+    crate_name = "console_backend",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":registers",
+        "@pigweed//pw_status/rust:pw_status",
+    ],
+)
+
+rust_library(
+    name = "critical_section",
+    srcs = ["critical_section.rs"],
+    crate_name = "ssmcu_critical_section",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = ["@rust_crates//:critical-section"],
+)
+
+# The common entry is architecture-only; it has no CM4 startup or peripherals.
+rust_library(
+    name = "entry",
+    srcs = ["//target/veer:entry.rs"],
+    crate_root = "//target/veer:entry.rs",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        "@pigweed//pw_kernel/arch/riscv:arch_riscv",
+        "@pigweed//pw_kernel/kernel",
+        "@rust_crates//:riscv-rt",
+    ],
+)
+
+rust_library(
+    name = "i3c_hci",
+    srcs = ["//target/ast10x0/peripherals:i3c_hci_sources"],
+    crate_root = "//target/ast10x0/peripherals:i3c_hci_crate.rs",
+    crate_name = "ast10x0_i3c_hci",
+    crate_features = ["ssmcu-pio"],
+    edition = "2024",
+    aliases = {":pac": "ast1080_pac"},
+    # Match the working driver's optimized FIFO-service path.
+    rustc_flags = ["-Copt-level=s"],
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":pac",
+        "@rust_crates//:critical-section",
+    ],
+)
+
+exports_files(["runtime.ld.jinja"])

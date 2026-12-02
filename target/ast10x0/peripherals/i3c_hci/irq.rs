@@ -13,8 +13,9 @@
 //! - application event delivery and recovery remain in normal context;
 //! - the integration layer owns the NVIC vector and mask.
 
+use super::cpu::AtomicU32;
 use core::cell::{Cell, UnsafeCell};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
 use critical_section::Mutex;
 

@@ -289,3 +289,12 @@ See the [driver integration contract](../../../peripherals/i3c_hci/README.md#ker
 for CompletionWait registration, completion-mode selection, event waits and
 teardown ordering. Source-level race/cancellation cases are in completion.rs;
 they have not been compiled or executed.
+
+## SSMCU tests
+
+The tests in this directory remain CM4 images. The separate
+[SSMCU polling PIO loopback](../../../../veer/ast1040/tests/i3c_hci/kernel/loopback/pio/README.md)
+boots Pigweed on VeeR and drives the same ASPEED HCI0/HCI1 through an SSMCU PAC.
+It does not reuse CM4 startup, NVIC routing, linker addresses or DMA memory.
+The SSMCU PAC branch/commit is still required; see its platform guide before
+building or loading that image.

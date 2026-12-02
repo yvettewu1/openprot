@@ -14,7 +14,8 @@ pub struct I3cHciRegisters {
 }
 
 impl I3cHciRegisters {
-    /// Create a register facade for AST1080 I3C bus 0..8.
+    /// Create a PAC register facade for ASPEED HCI bus 0..8.
+    /// The selected PAC supplies the CPU-specific peripheral addresses.
     ///
     /// # Safety
     /// Caller must serialize access to the selected I3C controller.
@@ -785,9 +786,10 @@ impl I3cHciRegisters {
 
     /// Snapshot read-only SCU clock inputs. BSP must serialize clock changes.
     pub(crate) fn i3c_clock_registers(&self) -> (u32, u32) {
-        // SAFETY: fixed PAC SCU address; these are read-only accesses, not a claim
-        // of exclusive ownership or permission to change the shared clock tree.
-        let scu = unsafe { &*device::Scu::ptr() };
+        let scu = device::Scu::ptr();
+        // SAFETY: this CPU's mapped SCU window has the PAC register layout.
+        // These read-only accesses do not claim exclusive clock-tree ownership.
+        let scu = unsafe { &*scu };
         (scu.scu300().read().bits(), scu.scu284().read().bits())
     }
 
