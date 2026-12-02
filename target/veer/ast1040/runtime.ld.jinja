@@ -2,18 +2,18 @@
  * Licensed under the Apache-2.0 license
  * SPDX-License-Identifier: Apache-2.0
  *
- * SSMCU SRAM image. Keep mutable data out of the executable SRAM partition.
- * The loader/manifest must use the same 256 KiB executable-region boundary.
- * Last 4 KiB of SRAM and the ROM handoff in DCCM are not used by this image.
+ * SSMCU SRAM image, following OpenPRoT PR #730 (head 4f734850f5c1):
+ * code, initialized data, BSS and stacks share the kernel SRAM window.
+ * kernel.ram_start_address describes app placement, not a separate kernel
+ * data region. This kernel-only image leaves the rest of SRAM unused; its
+ * linker allocates no DCCM (the PIC separately reserves the redirect table).
  */
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 
 MEMORY {
-  CODE(rx) : ORIGIN = {{ kernel.flash_start_address | hex }},
+  RAM(rwx) : ORIGIN = {{ kernel.flash_start_address | hex }},
              LENGTH = {{ kernel.flash_size_bytes }}
-  DATA(rw) : ORIGIN = {{ kernel.ram_start_address | hex }},
-             LENGTH = {{ kernel.ram_size_bytes }}
 }
 
 SECTIONS {
@@ -37,15 +37,16 @@ SECTIONS {
     PROVIDE_HIDDEN(__fini_array_end = .);
     . = ALIGN(4);
     _code_end = .;
-  } > CODE
+  } > RAM
 
   .data : ALIGN(8) {
     _sdata = .;
     PROVIDE(__global_pointer$ = . + 0x800);
-    *(.data .data.* .sdata .sdata.*)
+    /* Cover every initialized-data family handled by riscv-rt 0.12.2. */
+    *(.data .data.* .sdata .sdata.* .sdata2 .sdata2.*)
     . = ALIGN(8);
     _edata = .;
-  } > DATA AT > CODE
+  } > RAM
   _sidata = LOADADDR(.data);
   _kernel_end = LOADADDR(.data) + SIZEOF(.data);
 
@@ -53,37 +54,46 @@ SECTIONS {
     _sbss = .;
     *(.bss .bss.* .sbss .sbss.* COMMON)
     . = ALIGN(64);
-    /* No DMA resources are configured by the ssmcu-pio driver library.
+    /* No DMA resources are configured by the VeeR PIO board configuration.
        Keep zero-sized/unused pool sections with BSS rather than in the image. */
     *(.dma_nc .dma_nc.*)
     . = ALIGN(8);
     _ebss = .;
-  } > DATA
+  } > RAM
 
   .stack (NOLOAD) : ALIGN(16) {
     _stack_bottom = .;
-    . = ORIGIN(DATA) + LENGTH(DATA);
+    . = ORIGIN(RAM) + LENGTH(RAM);
     _stack_start = .;
-  } > DATA
+  } > RAM
   ASSERT(_stack_start - _stack_bottom >= 8K, "SSMCU startup stack has less than 8 KiB")
 
   /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note .note.*) }
 }
 
-ASSERT(ORIGIN(CODE) == 0x21c00000, "AST1040 SSMCU entry must be in MCU SRAM")
-ASSERT(ORIGIN(DATA) == 0x21c40000, "SSMCU executable/data split must match the loader")
-ASSERT(ORIGIN(DATA) + LENGTH(DATA) <= 0x21c7f000, "SSMCU SRAM reservation overlap")
+ASSERT(ORIGIN(RAM) == 0x21c00000, "AST1040 SSMCU entry must be in MCU SRAM")
+ASSERT(ORIGIN(RAM) + LENGTH(RAM) <= 0x21c80000, "SSMCU kernel exceeds MCU SRAM")
+/* Raw .bin loading jumps to SRAM start; ENTRY alone only affects the ELF. */
+ASSERT(_start == ORIGIN(RAM), "SSMCU reset entry must be the first loaded instruction")
+ASSERT(_sdata % 4 == 0 && _edata % 4 == 0 && _sidata % 4 == 0,
+       "SSMCU initialized data must be word aligned")
+ASSERT(_sbss % 4 == 0 && _ebss % 4 == 0,
+       "SSMCU zero-initialized data must be word aligned")
+ASSERT(_sidata == _sdata, "SSMCU SRAM data must load at its runtime address")
+ASSERT(_edata <= _sbss && _ebss <= _stack_bottom,
+       "SSMCU data, BSS and startup stack must not overlap")
+ASSERT(_stack_start % 16 == 0, "SSMCU startup stack must be ABI aligned")
 
-REGION_ALIAS("REGION_TEXT", CODE);
-REGION_ALIAS("REGION_RODATA", CODE);
-REGION_ALIAS("REGION_DATA", DATA);
-REGION_ALIAS("REGION_BSS", DATA);
-REGION_ALIAS("REGION_HEAP", DATA);
-REGION_ALIAS("REGION_STACK", DATA);
+REGION_ALIAS("REGION_TEXT", RAM);
+REGION_ALIAS("REGION_RODATA", RAM);
+REGION_ALIAS("REGION_DATA", RAM);
+REGION_ALIAS("REGION_BSS", RAM);
+REGION_ALIAS("REGION_HEAP", RAM);
+REGION_ALIAS("REGION_STACK", RAM);
 
-_stext = ORIGIN(CODE);
-_ram_start = ORIGIN(DATA);
-_ram_end = ORIGIN(DATA) + LENGTH(DATA);
+_stext = ORIGIN(RAM);
+_ram_start = ORIGIN(RAM);
+_ram_end = ORIGIN(RAM) + LENGTH(RAM);
 _max_hart_id = 0;
 _hart_stack_size = 8K;
 _heap_size = 0;
@@ -118,7 +128,6 @@ PROVIDE(SupervisorSoft = DefaultHandler);
 PROVIDE(MachineSoft = DefaultHandler);
 PROVIDE(SupervisorTimer = DefaultHandler);
 PROVIDE(MachineTimer = DefaultHandler);
-PROVIDE(MachineTimer = DefaultHandler);
 PROVIDE(SupervisorExternal = DefaultHandler);
 PROVIDE(MachineExternal = DefaultHandler);
 PROVIDE(DefaultHandler = DefaultInterruptHandler);
@@ -128,9 +137,9 @@ PROVIDE(_setup_interrupts = default_setup_interrupts);
 PROVIDE(_mp_hook = default_mp_hook);
 PROVIDE(_start_trap = default_start_trap);
 
-pw_bloat_config_memory_region_FLASH_start = ORIGIN(CODE);
-pw_bloat_config_memory_region_FLASH_end = ORIGIN(CODE) + LENGTH(CODE);
-pw_bloat_config_memory_region_RAM_start = ORIGIN(DATA);
-pw_bloat_config_memory_region_RAM_end = ORIGIN(DATA) + LENGTH(DATA);
+pw_bloat_config_memory_region_FLASH_start = ORIGIN(RAM);
+pw_bloat_config_memory_region_FLASH_end = ORIGIN(RAM) + LENGTH(RAM);
+pw_bloat_config_memory_region_RAM_start = ORIGIN(RAM);
+pw_bloat_config_memory_region_RAM_end = ORIGIN(RAM) + LENGTH(RAM);
 
 {% include "pigweed_linker_sections.ld.jinja" %}

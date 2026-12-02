@@ -1050,7 +1050,10 @@ impl<'a, Y: FnMut(u32)> I3cHciPio<'a, Y> {
             self.regs.write_pio_command_queue_port(command.word);
             // Publish the queued target transfer before the other local HCI is
             // allowed to initiate its controller read.
-            super::cpu::io_barrier();
+            #[cfg(target_arch = "arm")]
+            unsafe {
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            }
             if let Some(trace) = self.trace {
                 trace(format_args!(
                     "TARGET HCI{} queued HC={:08x} PIO={:08x}",

@@ -1,0 +1,50 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//target/veer/ast1040:defs.bzl", "TARGET_COMPATIBLE_WITH")
+
+package(default_visibility = ["//target/veer/ast1040:__subpackages__"])
+
+# VeeR-owned driver source. The PAC supplies all ASPEED register addresses.
+rust_library(
+    name = "i3c_hci",
+    srcs = [
+        "i3c_hci_crate.rs",
+        "i3c_hci/api.rs",
+        "i3c_hci/aspeed.rs",
+        "i3c_hci/ccc.rs",
+        "i3c_hci/cmd.rs",
+        "i3c_hci/completion.rs",
+        "i3c_hci/config.rs",
+        "i3c_hci/constants.rs",
+        "i3c_hci/core.rs",
+        "i3c_hci/cpu.rs",
+        "i3c_hci/daa.rs",
+        "i3c_hci/dat.rs",
+        "i3c_hci/dct.rs",
+        "i3c_hci/diagnostics.rs",
+        "i3c_hci/dma.rs",
+        "i3c_hci/dma_memory.rs",
+        "i3c_hci/error.rs",
+        "i3c_hci/irq.rs",
+        "i3c_hci/master.rs",
+        "i3c_hci/mod.rs",
+        "i3c_hci/pio.rs",
+        "i3c_hci/registers.rs",
+        "i3c_hci/target.rs",
+        "i3c_hci/transport.rs",
+        "i3c_hci/types.rs",
+    ],
+    crate_name = "aspeed_i3c_hci",
+    crate_root = "i3c_hci_crate.rs",
+    edition = "2024",
+    aliases = {"//target/veer/ast1040:pac": "aspeed_pac"},
+    # Service the four-entry target response FIFO promptly.
+    rustc_flags = ["-Copt-level=s"],
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//target/veer/ast1040:pac",
+        "@rust_crates//:critical-section",
+    ],
+)

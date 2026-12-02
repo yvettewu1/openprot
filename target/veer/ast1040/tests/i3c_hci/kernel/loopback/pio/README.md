@@ -2,18 +2,16 @@
 
 Standalone AST1040 SSMCU image: Pigweed kernel, HCI0 controller and HCI1 target,
 PIO and polling on both ports. It uses the existing generic I3C controller/target
-APIs and the shared board identities/timing. It does not enable HCI IRQ delivery,
+APIs and the VeeR board identities/timing. It does not enable HCI IRQ delivery,
 allocate DMA rings, or start OpenPRoT services.
 
-## Build after the PAC is available
+## Build
 
-Register the new SSMCU PAC repository/commit as described in the
-[platform guide](../../../../../README.md). `PAC_TARGET` below must contain that
-repository's actual Bazel `rust_library` label:
+The platform selects the pinned `cptra-ss` PAC automatically; see the
+[platform guide](../../../../../README.md).
 
 ```bash
 bazel build --platforms=//target/veer/ast1040 \
-  --//target/veer/ast1040:pac="$PAC_TARGET" \
   //target/veer/ast1040/tests/i3c_hci/kernel/loopback/pio:pio
 ```
 
@@ -23,24 +21,27 @@ Expected binary:
 bazel-bin/target/veer/ast1040/tests/i3c_hci/kernel/loopback/pio/pio.bin
 ```
 
-No build has been run. Until the SSMCU PAC is selected, the default dependency
-fails analysis deliberately. The CM4 PAC is not a substitute.
+No build or hardware validation has been run for this SSMCU image.
 
 ## Load and wire
 
 Use the authenticated SSMCU runtime image slot, with entry/load address
-`0x21c00000`. The loader/manifest must match this image's 256 KiB executable SRAM
-partition ending at `0x21c40000`. Bundle/sign it using the SSMCU boot flow; the
-existing CM4 PLDM update payload is a different image. The build target emits
-a raw binary, not a signed firmware bundle.
+`0x21c00000`. Board startup follows [PR #730](https://github.com/OpenPRoT/openprot/pull/730):
+kernel code, data, BSS and stacks share one SRAM window. This test reserves
+256 KiB ending at `0x21c40000`; initialized data needs no separate load region.
+See the [platform guide](../../../../../README.md) for the reference revision
+and HCI-specific stack/memory budgets. Bundle/sign it using the SSMCU boot flow;
+the existing CM4 PLDM update payload is a different image. The build target
+emits a raw binary, not a signed firmware bundle.
 
 Connect the same LV HCI0/HCI1 pins as the CM4 loopback: SCL0 to SCL1 and SDA0 to
 SDA1, with compatible voltage levels. Isolate AST2700 and ensure no CM4 firmware
-owns the ports. UART output uses the loader-configured UART at `0x34c33c00`.
+owns the ports. UART output uses the loader-configured `Uart5` from the PAC.
 
 ## Checks and expected output
 
-The test resets only HCI0/HCI1, initializes the target before the controller,
+Before its banners, the test stops the ROM-started MCU watchdog and resets
+only HCI0/HCI1. It initializes the target before the controller,
 discovers the configured PID, drains DAA notifications, and enables a two-byte
 IBI payload. It checks the ENEC notification and hardware SIR enable.
 

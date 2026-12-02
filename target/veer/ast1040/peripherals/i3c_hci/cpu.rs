@@ -1,20 +1,13 @@
 // Licensed under the Apache-2.0 license
 // SPDX-License-Identifier: Apache-2.0
 
-//! CPU synchronization shared by the CM4 and SSMCU views of ASPEED HCI.
+//! CPU synchronization for the VeeR ASPEED HCI driver.
 //! This does not choose DMA addresses or perform cache maintenance.
 
 /// Order descriptor/data accesses and MMIO ownership updates. The ring code
 /// still checks device completion and DMA-idle status separately.
 #[inline(always)]
 pub(crate) fn io_barrier() {
-    #[cfg(target_arch = "arm")]
-    // SAFETY: DSB orders memory and device accesses; it changes no Rust-owned
-    // memory. Keep the existing CM4 barrier at each publication/consumption site.
-    unsafe {
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    }
-
     #[cfg(target_arch = "riscv32")]
     // SAFETY: FENCE orders reads/writes of both memory and I/O on the SSMCU.
     // Omitting nomem/readonly also prevents compiler motion across the barrier.
@@ -23,11 +16,11 @@ pub(crate) fn io_barrier() {
     }
 
     // The host FIFO model has no physical DMA or device memory.
-    #[cfg(not(any(target_arch = "arm", target_arch = "riscv32")))]
+    #[cfg(not(target_arch = "riscv32"))]
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-// CM4 keeps exactly the native atomics used by the working driver.
+// Host models use native atomics; RV32IMC uses the single-hart implementation.
 #[cfg(target_has_atomic = "32")]
 pub(crate) type AtomicU32 = core::sync::atomic::AtomicU32;
 

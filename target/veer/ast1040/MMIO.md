@@ -3,12 +3,15 @@
 The repository [MMIO policy](../../../docs/src/design/mmio.md) applies.
 
 - [`registers.rs`](registers.rs) is the PAC boundary for the standalone board's
-  SCU pin/clock/reset setup and polled loader UART. It exposes a single-use board
-  token and byte output, with no public register pointers or PAC types.
-- HCI access remains in the shared
-  [`i3c_hci/registers.rs`](../../ast10x0/peripherals/i3c_hci/registers.rs) boundary,
-  compiled against the selected SSMCU PAC. Command and event logic stays in the
-  shared driver, not the board wrapper.
+  SCU pin/clock/reset setup and polled loader UART. The same boundary stops the
+  ROM-started MCI watchdog through `//target/veer/peripherals:wdt`, matching
+  PR #730's standalone test. This existing driver uses Caliptra MCI register
+  definitions; MCI is not in the ASPEED PAC. The boundary exposes a single-use
+  board token and byte output, with no public register pointers or PAC types.
+- HCI access lives in the VeeR
+  [`i3c_hci/registers.rs`](peripherals/i3c_hci/registers.rs) boundary, compiled
+  against the board PAC. PAC accessors supply peripheral addresses directly.
+  Command and event logic stays in the driver.
 - [`config.rs`](config.rs) supplies address constants to Pigweed's existing PIC,
   CLINT timer and PMP boundaries. It performs no raw peripheral accesses.
 - [`critical_section.rs`](critical_section.rs) controls machine-mode MSTATUS.MIE.

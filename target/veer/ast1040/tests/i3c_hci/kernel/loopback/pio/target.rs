@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 
-use ast10x0_i3c_hci::{
+use aspeed_i3c_hci::{
     CompletionMode, Controller, ControllerEvent, I3cController, I3cDevice, I3cHciCore, I3cHciError,
     I3cHciMaster, I3cHciTarget, I3cTarget, IoMode, TargetEvent, config,
 };
@@ -358,8 +358,11 @@ fn run_ports() -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let mut board = LoopbackBoard::take().ok_or("SSMCU PAC mismatch or ports already owned")?;
+    let mut board = LoopbackBoard::take().ok_or("HCI ports already owned")?;
+    // Stop the ROM watchdog before any test console output can stall.
     board.prepare();
+    info!("SSMCU LOOPBACK: HCI0 PIO -> HCI1 PIO; polling only");
+    info!("Wire LV SCL0-SCL1 and SDA0-SDA1; isolate AST2700; CM4 must not own HCI");
     let outcome = run_ports();
     // Both sessions have ended before the board resets/gates HCI0/HCI1.
     board.stop();
@@ -372,8 +375,6 @@ impl TargetInterface for Target {
     const NAME: &'static str = "AST1040 SSMCU HCI polling PIO loopback";
 
     fn main() -> ! {
-        info!("SSMCU LOOPBACK: HCI0 PIO -> HCI1 PIO; polling only");
-        info!("Wire LV SCL0-SCL1 and SDA0-SDA1; isolate AST2700; CM4 must not own HCI");
         match run() {
             Ok(()) => console_backend::print(format_args!("TEST_RESULT:PASS\n")),
             Err(error) => console_backend::print(format_args!(

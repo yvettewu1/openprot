@@ -3,7 +3,8 @@
 #![no_std]
 
 //! AST1040 SSMCU platform, independent of the generic VeeR emulator/FPGA maps.
-//! Reference: caliptra-mcu-sw 98d8659, platforms/ast1040/config/src/lib.rs.
+//! Board reference: OpenPRoT PR #730, head 4f734850f5c1:
+//! target/veer/{ast1080_memory_map,config}.rs (the ASPEED AST1040 SSMCU map).
 //! No ASPEED HCI PIC numbers are assumed or registered by the polling image.
 
 use core::ops::Range;
@@ -14,11 +15,18 @@ pub use kernel_config::{
     VeerPicConfigInterface,
 };
 
+/// SSMCU-local MCI block from PR #730's AST1040 memory map.
+/// Shared by the kernel timer and standalone board watchdog initialization.
+pub const MCI_BASE: usize = 0x2100_0000;
+
 pub struct KernelConfig;
 
 impl KernelConfigInterface for KernelConfig {
-    // Matches the reference AST1040 runtime TIMER_FREQUENCY_HZ.
+    // Matches PR #730's AST1080 configuration using the AST1040 SSMCU map.
     const SYSTEM_CLOCK_HZ: u64 = 400_000_000;
+    // The HCI loopback runs both ports on the bootstrap kernel thread, as the
+    // CM4 kernel test does. Its stack is separate from the reset stack.
+    const KERNEL_STACK_SIZE_BYTES: usize = 16_384;
 }
 
 impl RiscVKernelConfigInterface for KernelConfig {
@@ -49,8 +57,8 @@ pub struct TimerConfig;
 
 impl ClintTimerConfigInterface for TimerConfig {
     // SSMCU MCI, not the ASPEED I/O-die peripheral window.
-    const MTIME_REGISTER: usize = 0x2100_00e4;
-    const MTIMECMP_REGISTER: usize = 0x2100_00ec;
+    const MTIME_REGISTER: usize = MCI_BASE + 0xe4;
+    const MTIMECMP_REGISTER: usize = MCI_BASE + 0xec;
 }
 
 unsafe extern "C" {

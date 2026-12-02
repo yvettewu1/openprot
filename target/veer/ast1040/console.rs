@@ -9,7 +9,7 @@ pub fn console_backend_write_all(bytes: &[u8]) -> pw_status::Result<()> {
     if ssmcu_board::write_console(bytes) {
         Ok(())
     } else {
-        Err(pw_status::Status::Unavailable)
+        Err(pw_status::Error::Unavailable)
     }
 }
 

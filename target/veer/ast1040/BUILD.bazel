@@ -4,7 +4,7 @@
 load("@pigweed//pw_build:merge_flags.bzl", "flags_from_dict")
 load("@pigweed//pw_kernel:flags.bzl", "KERNEL_DEVICE_COMMON_FLAGS")
 load("@rules_rust//rust:defs.bzl", "rust_library")
-load(":defs.bzl", "TARGET_COMPATIBLE_WITH", "pac_required")
+load(":defs.bzl", "TARGET_COMPATIBLE_WITH")
 
 package(default_visibility = [":__subpackages__"])
 
@@ -28,16 +28,11 @@ platform(
     }),
 )
 
-# The engineer supplies the branch/commit with SSMCU addresses. Fail at analysis
-# rather than silently using the CM4 PAC or inventing a repository revision.
-pac_required(
-    name = "pac_not_selected",
-    tags = ["manual"],
-)
-
+# Use the SSMCU address map directly; retain an override for PAC development.
 label_flag(
     name = "pac",
-    build_setting_default = ":pac_not_selected",
+    build_setting_default = "@ast1080_cptra_ss_pac//:ast1080_cptra_ss_pac",
+    tags = ["manual"],
 )
 
 rust_library(
@@ -60,7 +55,9 @@ rust_library(
     aliases = {":pac": "device"},
     target_compatible_with = TARGET_COMPATIBLE_WITH,
     deps = [
+        ":config",
         ":pac",
+        "//target/veer/peripherals:wdt",
         "@rust_crates//:critical-section",
     ],
 )
@@ -97,23 +94,6 @@ rust_library(
         "@pigweed//pw_kernel/arch/riscv:arch_riscv",
         "@pigweed//pw_kernel/kernel",
         "@rust_crates//:riscv-rt",
-    ],
-)
-
-rust_library(
-    name = "i3c_hci",
-    srcs = ["//target/ast10x0/peripherals:i3c_hci_sources"],
-    crate_root = "//target/ast10x0/peripherals:i3c_hci_crate.rs",
-    crate_name = "ast10x0_i3c_hci",
-    crate_features = ["ssmcu-pio"],
-    edition = "2024",
-    aliases = {":pac": "ast1080_pac"},
-    # Match the working driver's optimized FIFO-service path.
-    rustc_flags = ["-Copt-level=s"],
-    target_compatible_with = TARGET_COMPATIBLE_WITH,
-    deps = [
-        ":pac",
-        "@rust_crates//:critical-section",
     ],
 )
 

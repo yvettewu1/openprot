@@ -348,25 +348,8 @@ exercises real Pigweed blocking, cancellation, deadlines and I3C traffic.
 Use CompletionMode::Polling to return to polling while retaining an existing
 target drain ISR.
 
-## AST1040 SSMCU polling bring-up
+## AST1040 SSMCU port
 
-The [SSMCU platform](../../../veer/ast1040/README.md) compiles this same driver
-against a separately selected PAC with the existing register API and SSMCU
-addresses: HCI0 `0x34c20000`, HCI1 `0x34c21000`, SCU `0x34c02000`.
-CM4 continues using its existing PAC. Register pointers come from the selected
-PAC; no runtime address translation or Caliptra internal I3C driver is used.
-
-The private CPU synchronization layer preserves CM4's DSB instructions and
-native atomic latches. RV32 uses I/O/memory fences and, when native atomics are
-unavailable, the runtime's nesting-safe critical section. Each port must have
-one CPU owner.
-
-The new kernel-booted loopback explicitly selects PIO with polling completion.
-Its `ssmcu-pio` build feature reserves no DMA storage; CM4's board defaults and
-DMA budgets remain unchanged. The SSMCU PAC revision is still pending, so the
-new image is source-only until that dependency is supplied and validated.
-
-HCI IRQ routing and DMA memory mapping remain separate work. Do not reuse CM4's
-DMA reservation by changing its address prefix. The SSMCU image belongs in the
-authenticated SSMCU runtime slot, not the CM4 PLDM payload. Existing CM4 tests
-and the MCTP ENEC response bypass retain their behavior.
+The independent [VeeR peripheral package](../../../veer/ast1040/peripherals/README.md)
+owns the SSMCU HCI port and uses its board PAC directly. This directory remains
+the CM4 implementation.
