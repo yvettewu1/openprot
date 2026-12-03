@@ -3,7 +3,9 @@
  */
 ENTRY(Reset)
 
-/* Retain the existing target's SRAM-at-zero mapping. */
+/* AST1040 CM4 sees internal HyperRAM at zero; SRAM is a legacy region name.
+ * The 128 KiB DMA pool is HyperRAM offset 0x000A0000, also its HCI DMA address.
+ * The loader must make HyperRAM usable before loading/executing this image. */
 MEMORY
 {
     SRAM (rwx) : ORIGIN = 0x00000000, LENGTH = 640K
@@ -33,7 +35,7 @@ SECTIONS
         *(.data .data.*)
         . = ALIGN(4);
     } > SRAM
-    /* The complete binary is loaded into SRAM: .data is already in place. */
+    /* The binary is loaded into CM4 HyperRAM: .data is already in place. */
     .bss (NOLOAD) :
     {
         . = ALIGN(4);

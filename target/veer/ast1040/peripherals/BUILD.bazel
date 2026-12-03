@@ -44,7 +44,7 @@ rust_library(
     rustc_flags = ["-Copt-level=s"],
     target_compatible_with = TARGET_COMPATIBLE_WITH,
     deps = [
-        "//target/veer/ast1040:dma_region",
+        "//hal/dma",
         "//target/veer/ast1040:pac",
         "@rust_crates//:critical-section",
     ],

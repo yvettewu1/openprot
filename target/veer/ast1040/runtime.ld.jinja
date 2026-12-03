@@ -5,7 +5,8 @@
  * SSMCU SRAM image, following OpenPRoT PR #730 (head 4f734850f5c1):
  * code, initialized data, BSS and stacks share the kernel SRAM window.
  * kernel.ram_start_address describes app placement, not a separate kernel
- * data region. HCI DMA has a separate HyperRAM NOLOAD reservation.
+ * data region. HCI DMA has a separate internal HyperRAM NOLOAD reservation:
+ * CPU/LSU 0xc0100000 (selector zero), HCI/CM4 offset 0x00100000.
  * No DCCM is allocated by this script.
  */
 OUTPUT_ARCH(riscv)

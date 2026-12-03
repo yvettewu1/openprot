@@ -311,17 +311,17 @@ impl Ring {
             IBI_STATUS_STORAGE_BYTES,
         )?;
         // Validate every complete allocation before clearing memory or publishing
-        // bases; an enlarged user pool must remain inside DMA-addressable SRAM.
+        // bases; an enlarged user pool must remain inside DMA-addressable memory.
         dma_address(
             ring.memory.descriptors.cast(),
             core::mem::size_of::<DescriptorMemory>(),
         )?;
         dma_address(ring.memory.ibi_data, core::mem::size_of::<IbiDataMemory>())?;
         dma_address(ring.memory.payload, ring.memory.payload_capacity)?;
-        // NOLOAD SRAM is not zeroed by the shared startup. Explicitly initialize
-        // it before the DMA engine owns any descriptor or buffer.
+        // NOLOAD descriptor/IBI storage is not zeroed by the shared startup.
+        // Explicitly initialize it before enabling the DMA ring.
         // SAFETY: the complete memory claim was validated above; the ring is
-        // stopped and no other owner can access these SRAM allocations.
+        // stopped and no other owner can access these DMA memory allocations.
         unsafe {
             core::ptr::write_bytes(ring.memory.descriptors, 0, 1);
             core::ptr::write_bytes(
@@ -331,7 +331,7 @@ impl Ring {
             );
         }
         // Poison all response storage, including padding, so a misplaced DMA
-        // write is distinguishable from untouched SRAM in the failure dump.
+        // write is distinguishable from untouched DMA memory in the failure dump.
         // SAFETY: the live claim owns aligned DescriptorMemory; this forms a
         // pointer to its response storage without reading hardware-owned words.
         let responses = unsafe { addr_of_mut!((*ring.memory.descriptors).responses).cast::<u32>() };
@@ -477,7 +477,7 @@ impl Ring {
         )
         .ok_or(DmaError::Fault("DMA payload SRAM exhausted"))?;
         // SAFETY: payload_offset validated this allocation within our claimed
-        // SRAM pool; hardware cannot own a second allocation in this slot.
+        // DMA memory pool; hardware cannot own a second allocation in this slot.
         let pointer = unsafe { self.memory.payload.add(offset) };
         if len != 0 {
             dma_address(pointer, len)?;
@@ -855,8 +855,8 @@ impl Ring {
         ]
     }
 
-    /// Allocate the requested payload length in reserved SRAM. Keep allocation
-    /// ownership after submission errors; hardware may still reference it.
+    /// Allocate the requested payload length in reserved DMA memory. Keep
+    /// allocation ownership after submission errors; hardware may still reference it.
     /// Reinitialization after stopping the ring reclaims quarantined buffers.
     pub(super) fn transfer_buffered(
         &mut self,
@@ -1036,7 +1036,7 @@ impl Ring {
         // Write the complete descriptor.
         self.write_command(slot, words);
 
-        // Read back the actual descriptor from SRAM.
+        // Read back the actual descriptor from DMA memory.
         if let Some(trace) = self.trace {
             for i in 0..command.words().len() + 3 {
                 let value = unsafe { read_volatile(descriptor.add(i)) };
@@ -1088,7 +1088,7 @@ impl Ring {
     }
 
     fn try_response_visible(&self, pending: &PendingCommand) -> Option<u32> {
-        // Dequeue advancement does not guarantee SRAM writeback is visible.
+        // Dequeue advancement does not guarantee DMA memory writeback is visible.
         unsafe {
             asm!("dsb sy", options(nostack, preserves_flags));
         }
@@ -1113,7 +1113,7 @@ impl Ring {
             ));
         }
 
-        // Retain the existing ASPEED DMA-idle check before reading SRAM.
+        // Retain the existing ASPEED DMA-idle check before reading DMA memory.
         // Use the saved status: error bits have already been acknowledged.
         if intr & TRANSFER_ERROR != 0 {
             if let Some(trace) = self.trace {
@@ -1849,7 +1849,7 @@ impl super::completion::Operation for DmaCommandOperation<'_> {
 
 impl Drop for DmaCommandOperation<'_> {
     fn drop(&mut self) {
-        // Cancellation/timeout must not permit reuse of in-flight SRAM.
+        // Cancellation/timeout must not permit reuse of in-flight DMA memory.
         // IBI draining remains available for the diagnostic response bypass.
         if !self.completed {
             self.ring.commands.command_faulted.set(true);

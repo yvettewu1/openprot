@@ -55,7 +55,9 @@ impl HyperRam {
         })
     }
 
-    /// Initialize once and qualify/zero the supplied HyperRAM scratch region.
+    /// Initialize once and qualify/zero the supplied internal HyperRAM region.
+    /// Controller/PHY initialization serves all masters, not only SSMCU.
+    /// A warm controller is reused; CPU address mapping/cache setup is separate.
     ///
     /// The BSP must supply at least 64 KiB of mapped, uncached HyperRAM and keep
     /// the mapping stable. All RAM clients must be quiescent, with no inherited

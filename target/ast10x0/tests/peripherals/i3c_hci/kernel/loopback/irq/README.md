@@ -2,7 +2,7 @@
 
 This is a complete `pw_kernel` (Maize) image, including startup, kernel stacks,
 timer, interrupt vectors, completion adapter and the I3C test. The raw
-`irq.bin` can use the same SRAM-at-zero handoff as the existing standalone
+`irq.bin` can use the same CM4 HyperRAM-at-zero handoff as the existing standalone
 test binaries. It is not a task binary to load into an already-running kernel.
 
 ## Wiring and board settings
@@ -46,7 +46,7 @@ images retain their defaults and standalone startup.
 
 ## Loading the raw binary
 
-Load the complete binary at CPU SRAM address `0x00000000`. Use its vector
+Load the complete binary at CM4 CPU HyperRAM address `0x00000000`. Use its vector
 table: initial MSP is word 0, and the Thumb entry address is word 1 (`Boot`).
 Do not jump directly to the Rust test function. If the existing PLDM updater
 packages the payload, package this complete `irq.bin` in the same way.
@@ -60,8 +60,11 @@ handling, scheduler and timer.
 
 The linker keeps vectors at zero, code/data load image below `0x60000`,
 kernel data/stacks in `0x60000..0xa0000`, and existing identity-mapped DMA
-SRAM in `0xa0000..0xc0000`. The DMA section is NOLOAD and the driver
-initializes it. Link-time assertions guard overlaps.
+HyperRAM in `0xa0000..0xc0000`. The DMA section is NOLOAD and the driver
+initializes it. Link-time assertions guard overlaps. All these ranges are
+within AST1040 internal HyperRAM, which must already be usable before the image
+is loaded. The kernel pre-init hook changes cache policy, not HyperRAM controller
+initialization. See the [CM4/SSMCU/HCI memory mapping](../../../../../../../veer/ast1040/README.md#ast1040-hyperram-address-views).
 
 The private [kernel config](config.rs) assumes the AST1040 EVB CM4's 400 MHz CPU
 clock, consistent with the

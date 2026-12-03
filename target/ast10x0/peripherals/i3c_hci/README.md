@@ -53,12 +53,18 @@ Queue operations copy payloads into driver-owned DMA storage or hardware FIFO be
 
 ## Boundaries and current limits
 
+On AST1040, the CM4 DMA reservation is **internal HyperRAM** at
+`0x000a0000..0x000c0000`, with identical CPU and HCI DMA addresses.
+The SSMCU test reserves a different offset in the same physical memory.
+See the [CM4/SSMCU/HCI address table](../../../veer/ast1040/README.md#ast1040-hyperram-address-views)
+for the aliases, initialization responsibilities and cache policy.
+
 - Board code owns IRQ/NVIC setup. Transfers are synchronous with selectable polling or runtime-supplied interrupt waiting. The driver has no kernel dependency; the [Pigweed kernel adapter](../../backend/i3c_hci/README.md) supplies thread waiting separately.
 - A notification poll returns `None` when no event is ready; draining an event may perform bounded hardware polling. The controller poll preserves the caller's PIO signal-enable policy.
 - DMA faults/timeouts retain their diagnostic string in `I3cHciError::Dma`. Runtime cancellation maps to I3cHciError::Cancelled.
 - Raw address-changing CCCs are rejected. Use I3cBusManagement so address changes and cached device state remain coordinated.
-- DMA payloads use variable-length, DWORD-aligned allocations from the reserved-SRAM budget assigned to each enabled DMA instance in `config::BUSES`. Controller transfers can use the available pool; concurrent target TX commands share it. Descriptor length and available contiguous SRAM bound each request, with no 64-byte per-transfer limit. Configured pools plus descriptor/IBI storage must fit the existing 128 KiB DMA region; a compile-time assertion enforces the driver budget. IBI receive capacity remains independently bounded by its chunk ring. `with_poll_budget` controls unsuccessful probes per phase in both transports. These are iteration budgets, not elapsed microseconds. PIO retains its existing yield hook; DMA retains tight polling.
-- A completed transfer releases its payload allocation. Failed/timed-out controller submissions retain their allocation because DMA may still reference it. Stop and reinitialize the ring before reusing those slots. Caller buffers may be reused when the synchronous API returns, since hardware uses driver-owned SRAM.
+- DMA payloads use variable-length, DWORD-aligned allocations from the reserved DMA memory budget assigned to each enabled DMA instance in `config::BUSES`. Controller transfers can use the available pool; concurrent target TX commands share it. Descriptor length and available contiguous DMA memory bound each request, with no 64-byte per-transfer limit. Configured pools plus descriptor/IBI storage must fit the existing 128 KiB DMA region; a compile-time assertion enforces the driver budget. IBI receive capacity remains independently bounded by its chunk ring. `with_poll_budget` controls unsuccessful probes per phase in both transports. These are iteration budgets, not elapsed microseconds. PIO retains its existing yield hook; DMA retains tight polling.
+- A completed transfer releases its payload allocation. Failed/timed-out controller submissions retain their allocation because DMA may still reference it. Stop and reinitialize the ring before reusing those slots. Caller buffers may be reused when the synchronous API returns, since hardware uses driver-owned DMA memory.
 - PIO and DMA retain separate FIFO/chunk consumption rules. Shared controller IBI status decoding lives in cmd.rs.
 - With `from_board()` / `init_configured()`, `scl_hz` selects the command bank and generates PHY counters. Explicit low-level constructors still require BSP-provided timing matching their command rate.
 - Existing low-level APIs remain for diagnostics and incremental migration. This refactor establishes the application boundary; it does not remove all register/debug code from the backend.
@@ -99,7 +105,7 @@ and paired V2 DAA completion remain separate state machines.
 
 ## Initialization role and wait boundary
 
-DMA mode follows `core.init_mode()`: `init_primary()` selects controller transfers; `init_secondary()` and `init_target()` select target transfers. Plain `init()` does not choose a logical role, so DMA ring initialization rejects it. Role is recorded only after successful initialization. The bus number selects independent SRAM storage, never the role. Later controller-role handoff requires stopping/reconfiguring the ring; this change does not implement dynamic role switching.
+DMA mode follows `core.init_mode()`: `init_primary()` selects controller transfers; `init_secondary()` and `init_target()` select target transfers. Plain `init()` does not choose a logical role, so DMA ring initialization rejects it. Role is recorded only after successful initialization. The bus number selects independent DMA storage, never the role. Later controller-role handoff requires stopping/reconfiguring the ring; this change does not implement dynamic role switching.
 
 Controller DMA follows descriptor publication → sampled event acknowledgement → DMA-idle probe → response-visibility probe → response dequeue. `progress_command` implements these phases; the selected completion adapter drives them. Both policies use the same probes, response processing and ownership guards. V2 DAA similarly separates pair publication, readiness observation, and completion/cancellation. PIO separates status readiness, waiting and response consumption. Target `poll_event` consumes an already-ready PIO response without entering the blocking response waiter.
 
@@ -135,7 +141,7 @@ let target = I3cHciTarget::from_configured_core(&mut core, yield_us)?;
 
 The two session alternatives are mutually exclusive. The target constructor applies identity and preserves the configured Secondary/Target mode. Low-level constructors remain available to hardware tests with explicit initialization. DMA on those paths still requires an enabled DMA allocation in the firmware table.
 
-DMA storage is compactly allocated for enabled nodes with a nonzero DMA reservation on any supported bus, independent of role and selected transport. Each instance has private descriptor storage, an IBI-data ring and an aligned TX/RX pool segment. Disabled and zero-budget nodes allocate none of these DMA resources. Selecting PIO on a DMA-capable node retains its static reservation, so another test image can select DMA without editing the board table. All seven board instances can be configured, but their combined DMA budgets must fit the board SRAM region (for example, seven 4 KiB payload budgets plus current ring storage fit 128 KiB). Descriptor strides remain hardware-reported and validated separately from payload budgets.
+DMA storage is compactly allocated for enabled nodes with a nonzero DMA reservation on any supported bus, independent of role and selected transport. Each instance has private descriptor storage, an IBI-data ring and an aligned TX/RX pool segment. Disabled and zero-budget nodes allocate none of these DMA resources. Selecting PIO on a DMA-capable node retains its static reservation, so another test image can select DMA without editing the board table. All seven board instances can be configured, but their combined DMA budgets must fit the board DMA memory region (for example, seven 4 KiB payload budgets plus current ring storage fit 128 KiB). Descriptor strides remain hardware-reported and validated separately from payload budgets.
 
 SCU/pinmux and physical wiring remain board responsibilities. DMA polling still uses its existing fixed budget. IRQ waiting is selected separately through the completion interface. Automatic secondary-to-active-controller handoff is not implemented.
 
@@ -167,7 +173,7 @@ Reference: [ASPEED Zephyr PHY timing](https://github.com/AspeedTech-BMC/zephyr/b
 - `cmd.rs`: pure V1/V2 encoding and rate selection. `ccc.rs`, `daa.rs`, `dat.rs`, and `dct.rs` remain separate. The device table now lives with DAT allocation.
 - `transport.rs`: one selected PIO or DMA backend; attachment validates bus, role and controller format. Controller DMA is no longer restricted to HCI0. Target `with_dma` now returns `Result`.
 - `completion.rs`: shared progress, polling and interrupt waiting. Polling progress resets the per-stage attempt budget; interrupt waits use a fixed monotonic deadline with timed rechecks for phases lacking a guaranteed IRQ.
-- `dma_memory.rs`: aligned storage, hardware-reported stride checks, address mapping and exclusive per-bus memory claims. Duplicate ring initialization is rejected before MMIO changes. Claims release on drop only after a confirmed stop; dropping a live or failed-to-stop ring retains its reservation. SRAM layout and identity bus mapping are unchanged.
+- `dma_memory.rs`: aligned storage, hardware-reported stride checks, address mapping and exclusive per-bus memory claims. Duplicate ring initialization is rejected before MMIO changes. Claims release on drop only after a confirmed stop; dropping a live or failed-to-stop ring retains its reservation. DMA memory layout and identity bus mapping are unchanged.
 - `registers.rs`: PAC access only, including raw DWORD access to dynamic table windows not represented as PAC arrays. `aspeed.rs` owns vendor setup sequences. `diagnostics.rs` owns opt-in register dump formatting.
 - `error.rs`: typed DMA timeout versus fault classification; no message-string comparisons decide recovery.
 
@@ -235,7 +241,7 @@ discard_partial_ibi() abandons a partially copied PIO notification. Repeated
 calls drain at most one available segment each, without resetting shared FIFOs.
 Once it returns true, a different output buffer may receive the next notification.
 An untouched event is never discarded by this operation. DMA has not copied a
-partial event, so it returns true and leaves that event queued in SRAM.
+partial event, so it returns true and leaves that event queued in DMA memory.
 
 Controller and target sessions share transport shutdown. Callers still mask the
 board/global interrupt path first; target disable runs even if DMA stop fails.
@@ -331,7 +337,7 @@ Interrupt timeouts are elapsed microseconds per wait/operation; legacy polling
 budgets remain iteration counts. Multi-command calls can contain several waits.
 
 Timeout/cancellation does not imply hardware stopped. Pending controller
-operations retain their existing fault/ownership guards; DMA SRAM is not
+operations retain their existing fault/ownership guards; DMA memory is not
 reused until explicit stop succeeds. A cancelled target event wait leaves
 queued TX/IBI owned by hardware: resume event handling or shut down. After
 a cancelled/expired PIO IBI receive, retain its buffer or complete

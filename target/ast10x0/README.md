@@ -2,6 +2,14 @@
 
 Pigweed kernel target for the AST10x0 platform.
 
+## AST1040 memory terminology
+
+For AST1040 CM4 I3C tests, the low-address image and DMA pool are in internal
+HyperRAM. Historical linker names such as `SRAM` and `RAM_NC` do not imply
+physical SRAM or configure caching. Other AST10x0 parts retain their own memory
+maps. See the [AST1040 CM4/SSMCU/HCI address views](../veer/ast1040/README.md#ast1040-hyperram-address-views)
+for the pool addresses and boot-time initialization responsibilities.
+
 ## Building
 
 Build all targets under the AST10x0 tree with:

@@ -21,7 +21,9 @@ pub(super) const IBI_STATUS_STORAGE_BYTES: usize =
     IBI_STATUS_RING_ENTRIES * DESCRIPTOR_STRIDE_CAPACITY;
 // Match the Zephyr ASPEED I3C vendor DMA hook for non-AST27XX:
 // pass the buffer address unchanged. The generic G2 CM4 address translator
-// is not called by that I3C hook. Keep cacheability separate from addressing.
+// is not called by that I3C hook. On AST1040, the reserved CM4 CPU range
+// 0x000a0000..0x000c0000 is internal HyperRAM, and HCI uses the same numeric
+// addresses (HyperRAM offsets). Keep cacheability separate from addressing.
 const DMA_BUS_OFFSET: u32 = 0;
 
 #[derive(Clone, Copy)]
@@ -115,6 +117,7 @@ pub(super) fn validate_descriptor_stride(
     Ok(())
 }
 
+// AST1040 example: response CPU pointer 0x000a0400 -> HCI address 0x000a0400.
 pub(super) fn dma_address(ptr: *const u8, len: usize) -> DmaResult<u32> {
     let start = ptr as usize;
     if start < 0x000a0000 || start.checked_add(len).is_none_or(|end| end > 0x000c0000) {
@@ -125,7 +128,7 @@ pub(super) fn dma_address(ptr: *const u8, len: usize) -> DmaResult<u32> {
         .ok_or(DmaError::Fault("DMA address overflow"))
 }
 
-// A failed shutdown keeps the reservation: hardware may still access SRAM.
+// A failed shutdown keeps the reservation: hardware may still access DMA memory.
 static CLAIMED: AtomicU32 = AtomicU32::new(0);
 pub(super) struct DmaMemory {
     pub(super) descriptors: *mut DescriptorMemory,

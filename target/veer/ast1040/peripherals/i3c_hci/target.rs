@@ -205,11 +205,22 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
         }
     }
 
-    /// Create and enable the target-side session from firmware configuration.
+    /// Create and enable a PIO target; DMA uses from_configured_core_with_memory.
     /// Secondary and pure target roles retain their configured vendor mode.
     pub fn from_configured_core<F: FnMut(u32)>(
         core: &'a mut super::core::I3cHciCore<F>,
         yield_us: Y,
+    ) -> Result<Self> {
+        Self::from_configured_core_with_memory(core, yield_us, None)
+    }
+
+    /// Configure a target with a prepared DMA mapper, or None for PIO.
+    /// Keep the mapping valid until session handles end and hardware is
+    /// confirmed stopped/reset, including after a failed shutdown.
+    pub fn from_configured_core_with_memory<F: FnMut(u32)>(
+        core: &'a mut super::core::I3cHciCore<F>,
+        yield_us: Y,
+        memory: Option<&dyn openprot_hal_dma::DmaMapper>,
     ) -> Result<Self> {
         let config = core.board_config().ok_or(I3cHciError::InvalidArgs)?;
         let identity = config.role.identity().ok_or(I3cHciError::InvalidArgs)?;
@@ -219,7 +230,10 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
         }
         let mut target = Self::new(core.regs(), yield_us).with_poll_budget(config.poll_budget);
         if config.io_mode == super::core::IoMode::Dma {
-            target = target.with_dma(Ring::init(core).map_err(I3cHciError::from)?)?;
+            let mapper = memory.ok_or(I3cHciError::Dma(super::error::DmaError::Fault(
+                "DMA requires a platform memory mapper",
+            )))?;
+            target = target.with_dma(Ring::init(core, mapper).map_err(I3cHciError::from)?)?;
         }
         if let Err(error) = target
             .configure(&identity)
@@ -291,7 +305,7 @@ impl<'a, Y: FnMut(u32)> I3cHciTarget<'a, Y> {
     }
 
     /// Attach an initialized target DMA ring before enable().
-    /// The caller initializes it using Ring::init(&peer_core).
+    /// The caller initializes it using Ring::init(&peer_core, mapper).
     pub fn with_dma(mut self, ring: Ring) -> Result<Self> {
         self.transport =
             self.transport

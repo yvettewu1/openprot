@@ -16,7 +16,7 @@ bazel build --platforms=//target/ast10x0 \
 
 Load the complete
 `bazel-bin/target/ast10x0/tests/peripherals/i3c_hci/kernel/loopback/irq/irq.bin`.
-The [IRQ test guide](loopback/irq/README.md) describes transport flags, SRAM image loading,
+The [IRQ test guide](loopback/irq/README.md) describes transport flags, CM4 HyperRAM image loading,
 wiring and expected logs. The package moved under `kernel/loopback/`;
 the binary name, image layout and startup are unchanged.
 

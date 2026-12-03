@@ -1,6 +1,6 @@
 # Licensed under the Apache-2.0 license
 # SPDX-License-Identifier: Apache-2.0
-"""Kernel-free I3C HCI firmware: ELF plus a raw SRAM binary."""
+"""Kernel-free I3C HCI firmware: ELF plus a raw CM4 HyperRAM binary."""
 
 load("@pigweed//pw_build:binary_tools.bzl", "pw_elf_to_bin")
 load("@rules_rust//rust:defs.bzl", "rust_binary")

@@ -10,32 +10,37 @@ identities, transfer ordering and shutdown.
 ## HyperRAM setup
 
 The descriptors, response/IBI rings and payload pools occupy a separate 128 KiB
-NOLOAD region at offset 1 MiB in HyperRAM:
+NOLOAD region at offset 1 MiB in AST1040 internal HyperRAM:
 
 | View | Reserved range (end exclusive) |
 | --- | --- |
 | VeeR LSU, C-window | `0xc0100000..0xc0120000` |
-| HCI DMA, offset test | `0x00100000..0x00120000` |
+| HCI DMA, HyperRAM offset | `0x00100000..0x00120000` |
 
 [The board memory contract](../../../../../dma_region.rs) and
-[linker](../../../../../runtime.ld.jinja) define this reservation. The driver
-verifies their agreement, bounds, alignment and mapping before using it.
+[linker](../../../../../runtime.ld.jinja) define this reservation. The platform
+DMA memory library verifies their agreement, bounds, alignment and mapping.
+HCI receives generic mapped buffers; it does not know the HyperRAM aliases.
+See the [CM4/SSMCU/HCI address views](../../../../../README.md#ast1040-hyperram-address-views)
+for the physical memory distinction and shared HyperRAM initialization versus
+SSMCU-specific LSU/cache setup.
+
 The former MCU SRAM reservation at `0x21c60000` is no longer used by DMA.
 The hardware-stride-sized descriptor storage and separate 4096-byte payload
 pool per enabled port are unchanged.
 
 The supplied ASPEED **2755/1040 Caliptra Subsystem Bus AXI Overview** describes
 AST1040 SS C-window access to SoC MBUS `0xf0000000` with selector zero.
-For this experiment, HCI descriptors use HyperRAM offsets starting at
+HCI descriptors use HyperRAM offsets starting at
 `0x00100000` instead of the SoC system address `0xf0100000`. This HCI
-address view has passed the DMA-controller/PIO-target loopback; DMA-target
-validation remains in progress. The CPU mapping and linker reservation are
+address view has passed the DMA-controller/PIO-target loopback, and target DMA
+was reported working after its RX publication fix. The CPU mapping and linker reservation are
 unchanged. All DMA loopback variants share this address setting.
 The board programs and reads back **LSU `0x10000148[7:0] = 0`**; it preserves
 the D/E/F fields. `0x10000094` is the separate IFU/SB/core-DMA selector and is
 not changed. This is memory translation, independent of direct PAC MMIO access.
 
-Before exposing any DMA storage, [the board component](../../../../../dma_memory.rs):
+Before exposing any DMA storage, [the platform DMA memory library](../../../../../dma_memory.rs):
 
 1. Checks the linker reservation against the shared CPU base and size before
    any HyperRAM probe or calibration write.
@@ -59,8 +64,10 @@ It borrows the pool exclusively for the duration of initialization; it neither
 stores that borrow nor publishes DMA readiness. The board owns the LSU/cache
 boundary and makes the pool available only after the driver succeeds.
 
-The allocator uses CPU pointers internally and HCI DMA offsets in hardware
-descriptors. Existing RISC-V fences order ownership transfers; they are not
+The shared runner passes board.hci_dma_memory() to Ring::init. The generic
+mapper produces CPU/device buffer views once during setup. The HCI allocator
+retains its static arrays and claims, uses CPU pointers internally and takes
+device addresses from those mapped views. Existing RISC-V fences order ownership transfers; they are not
 cache flushes. Caching remains bypassed for the entire test and after shutdown,
 so stale cached lines are never re-enabled.
 
@@ -68,7 +75,8 @@ so stale cached lines are never re-enabled.
 shared I3C DMA engine.** No CM4 service or other HyperRAM/HCI DMA client may run
 concurrently, and the handoff must not contain dirty live HyperRAM cache data.
 Reserve this region in any future multi-client firmware before reusing it.
-This implementation is prepared for hardware bring-up, not yet hardware-validated.
+Re-run this test after the platform-memory refactor; no build or hardware run
+was performed as part of that refactor.
 
 ## Build and load
 
@@ -211,4 +219,4 @@ The selected SSMCU PAC supplies HCI/SCU/UART directly but does not contain the
 subsystem cache/LSU or HyperRAM blocks; their reference typed register layouts
 are kept inside the board LSU/cache boundary and peripheral HyperRAM boundary,
 respectively. The pinned project's FMC/SPI paths
-use CPU transfers and are not evidence of HCI DMA SRAM reachability.
+use CPU transfers and are not evidence of HCI DMA memory reachability.

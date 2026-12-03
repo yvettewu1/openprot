@@ -52,7 +52,7 @@ pub trait I3cController {
     fn poll_event(&mut self, payload: &mut [u8]) -> Result<Option<ControllerEvent>>;
     /// Abandon a partially copied PIO IBI. Poll until true before reusing the
     /// receive buffer for a new event. Untouched queued events are preserved;
-    /// DMA leaves partial events in SRAM and immediately returns true.
+    /// DMA leaves partial events in DMA memory and immediately returns true.
     fn discard_partial_ibi(&mut self) -> Result<bool>;
 }
 

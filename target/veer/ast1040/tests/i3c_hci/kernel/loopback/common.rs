@@ -349,8 +349,8 @@ fn dma_command_failure(args: core::fmt::Arguments<'_>) {
     console_backend::print(format_args!("[ERR] {}\n", args));
 }
 
-fn init_ring(core: &Core) -> Result<Ring> {
-    let ring = Ring::init(core)
+fn init_ring(core: &Core, memory: &dyn openprot_hal_dma::DmaMapper) -> Result<Ring> {
+    let ring = Ring::init(core, memory)
         .map_err(|e| driver_error("DMA ring init", e.into()))?
         .with_failure_trace(dma_command_failure);
     // Status generation stays enabled; HCI sources are polled without a PIC route.
@@ -380,7 +380,11 @@ fn init_ring(core: &Core) -> Result<Ring> {
     Ok(ring)
 }
 
-fn run_ports(controller_io: IoMode, target_io: IoMode) -> Result<()> {
+fn run_ports(
+    controller_io: IoMode,
+    target_io: IoMode,
+    memory: &dyn openprot_hal_dma::DmaMapper,
+) -> Result<()> {
     let controller_bus = config::CONTROLLER_BUS;
     let target_bus = config::TARGET_BUS;
     if controller_bus != 0 || target_bus != 1 {
@@ -418,7 +422,7 @@ fn run_ports(controller_io: IoMode, target_io: IoMode) -> Result<()> {
                 // Bring-up diagnostics for the target status/response rings.
                 // The existing trace includes raw status before OP1 returns the
                 // entry. PIO receive formatting remains disabled.
-                .with_dma(init_ring(&target_core)?.with_trace(|args| info!("{}", args)))
+                .with_dma(init_ring(&target_core, memory)?.with_trace(|args| info!("{}", args)))
                 .map_err(|e| driver_error("target DMA attachment", e))?;
         }
         let outcome = (|| {
@@ -450,7 +454,7 @@ fn run_ports(controller_io: IoMode, target_io: IoMode) -> Result<()> {
             .with_command_descriptor(format);
             if controller_io == IoMode::Dma {
                 master = master
-                    .with_dma(init_ring(&controller_core)?)
+                    .with_dma(init_ring(&controller_core, memory)?)
                     .map_err(|e| driver_error("controller DMA attachment", e))?;
             }
             let mut controller = Controller::<_, 4>::from_master(master)
@@ -536,12 +540,13 @@ pub fn run(controller_io: IoMode, target_io: IoMode) -> Result<()> {
             controller_io, target_io
         );
         info!("Wire LV SCL0-SCL1 and SDA0-SDA1; isolate AST2700; CM4 must not own HCI");
-        run_ports(controller_io, target_io)
+        run_ports(controller_io, target_io, &board.hci_dma_memory())
     })();
-    // Both sessions have ended before the board resets/gates HCI0/HCI1.
-    // DMA mode also asserts the shared DMA reset, including on shutdown error.
-    // This also runs when HyperRAM preparation fails before sessions exist.
-    let stopped = board.stop();
+    // SAFETY: run_ports has returned and all its sessions/rings have dropped;
+    // no HCI ISR is registered. Reset can now stop hardware even after a failed
+    // ring shutdown, before restoring the mapping. This also runs when memory
+    // preparation fails before any session exists.
+    let stopped = unsafe { board.stop() };
     if let Err(error) = stopped {
         console_backend::print(format_args!("[ERR] Board cleanup failed: {}\n", error));
     }

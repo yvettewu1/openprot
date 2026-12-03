@@ -214,6 +214,8 @@ pub unsafe fn prepare_loopback(buses: &[u8], hv: bool) {
     unsafe { prepare(buses, hv, false) };
 }
 
+// AST1040: the loader has already made HyperRAM usable for this CM4 image.
+// The LV cache policy below is separate from HyperRAM controller/PHY init.
 unsafe fn prepare(buses: &[u8], hv: bool, verbose: bool) {
     let scu = unsafe { ast10x0_scu_pinctrl::ScuRegisters::new_global_unlocked() };
     // pin control

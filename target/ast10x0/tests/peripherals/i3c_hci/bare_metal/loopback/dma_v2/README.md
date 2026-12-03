@@ -12,7 +12,7 @@ The test checks the configured controller command-format capability before start
 
 Discovery publishes the V2 PID-read/address-assignment pair together through DMA, including terminal-NACK cleanup. The same DMA ring then handles ENEC, six rounds of private write, target IBI (`ae 2b`), and private read. Six rounds exercise ring wraparound. Target commands retain their separate one-word target encoding; this test exercises controller command V2.
 
-Controller DMA requires at least 28 bytes per entry: four command words plus three buffer-descriptor words. Hardware-provided larger strides are retained. SRAM DMA mapping, cache configuration and target-side support remain board-specific.
+Controller DMA requires at least 28 bytes per entry: four command words plus three buffer-descriptor words. Hardware-provided larger strides are retained. DMA memory mapping, cache configuration and target-side support remain board-specific.
 
 V2 discovery and ordinary commands do not fall back to PIO. The ENEC after discovery exercises ring reuse after the terminal DAA NACK. No build or hardware validation was performed when adding this test.
 

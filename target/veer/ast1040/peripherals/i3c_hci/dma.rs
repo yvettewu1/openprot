@@ -9,6 +9,7 @@ use super::error::{DmaError, I3cHciError, Result};
 use super::master::{HciTransfer, HciTransferResult, validate_transfer};
 use super::registers::I3cHciRegisters;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
+use openprot_hal_dma::DmaMapper;
 
 #[path = "dma_memory.rs"]
 mod memory;
@@ -223,19 +224,24 @@ impl Ring {
             .map(|trace| (&self.regs, self.event_status(), trace))
     }
 
-    pub fn init(core: &I3cHciCore<impl FnMut(u32)>) -> DmaResult<Self> {
-        Self::init_internal(core, None)
+    /// Initialize using the platform's prepared DMA mapping. The provider's
+    /// contract keeps it valid until all ring handles end and hardware stops.
+    /// The ring owns its static DMA storage; it does not borrow the mapper.
+    pub fn init(core: &I3cHciCore<impl FnMut(u32)>, memory: &dyn DmaMapper) -> DmaResult<Self> {
+        Self::init_internal(core, memory, None)
     }
 
     pub fn init_with_trace(
         core: &I3cHciCore<impl FnMut(u32)>,
+        memory: &dyn DmaMapper,
         trace: fn(core::fmt::Arguments<'_>),
     ) -> DmaResult<Self> {
-        Self::init_internal(core, Some(trace))
+        Self::init_internal(core, memory, Some(trace))
     }
 
     fn init_internal<F>(
         core: &I3cHciCore<F>,
+        mapper: &dyn DmaMapper,
         trace: Option<fn(core::fmt::Arguments<'_>)>,
     ) -> DmaResult<Self>
     where
@@ -244,7 +250,7 @@ impl Ring {
         let regs = core.regs();
         let mode = DmaMode::from_init_mode(core.init_mode())?;
         // Claim before any MMIO changes, so a second init cannot disrupt a live ring.
-        let memory = DmaMemory::claim(regs.bus() as usize)?;
+        let memory = DmaMemory::claim(regs.bus() as usize, mapper)?;
         let sections = core.sections();
         let rhs = sections.ring_headers_offset as usize;
         if rhs != 0x800 {
@@ -322,22 +328,16 @@ impl Ring {
             IBI_STATUS_RING_ENTRIES,
             IBI_STATUS_STORAGE_BYTES,
         )?;
-        // Validate every complete allocation before clearing memory or publishing
-        // bases; an enlarged user pool must remain inside DMA-addressable DMA memory.
-        dma_address(
-            ring.memory.descriptors.cast(),
-            core::mem::size_of::<DescriptorMemory>(),
-        )?;
-        dma_address(ring.memory.ibi_data, core::mem::size_of::<IbiDataMemory>())?;
-        dma_address(ring.memory.payload, ring.memory.payload_capacity)?;
+        // DmaMemory::claim mapped and validated every complete allocation
+        // before any memory access or publishing a hardware base.
         // NOLOAD DMA memory is not zeroed by the shared startup. Explicitly initialize
         // it before the DMA engine owns any descriptor or buffer.
         // SAFETY: the complete memory claim was validated above; the ring is
         // stopped and no other owner can access these DMA memory allocations.
         unsafe {
-            core::ptr::write_bytes(ring.memory.descriptors, 0, 1);
+            core::ptr::write_bytes(ring.memory.descriptor_ptr(), 0, 1);
             core::ptr::write_bytes(
-                ring.memory.ibi_data,
+                ring.memory.ibi_data.cpu_ptr(),
                 0,
                 IBI_CHUNK_SIZE * IBI_CHUNK_POOL_SIZE,
             );
@@ -354,36 +354,50 @@ impl Ring {
         }
         // Poison all response storage, including padding, so a misplaced DMA
         // write is distinguishable from untouched DMA memory in the failure dump.
+        let descriptors = ring.memory.descriptor_ptr();
         // SAFETY: the live claim owns aligned DescriptorMemory; this forms a
         // pointer to its response storage without reading hardware-owned words.
-        let responses = unsafe { addr_of_mut!((*ring.memory.descriptors).responses).cast::<u32>() };
+        let responses = unsafe { addr_of_mut!((*descriptors).responses).cast::<u32>() };
         for i in 0..RESPONSE_STORAGE_BYTES / 4 {
             unsafe {
                 write_volatile(responses.add(i), 0xffff_ffff);
             }
         }
-        let cmd_addr = dma_address(
-            // SAFETY: the claim owns this descriptor array; no reference escapes.
-            unsafe { addr_of_mut!((*ring.memory.descriptors).commands).cast() },
-            ENTRIES * ring.command_stride,
-        )?;
-        let resp_addr = dma_address(
-            // SAFETY: the claim owns this descriptor array; no reference escapes.
-            unsafe { addr_of_mut!((*ring.memory.descriptors).responses).cast() },
-            ENTRIES * ring.response_stride,
-        )?;
+        let cmd_addr = ring
+            .memory
+            .descriptors
+            .bus_address(
+                core::mem::offset_of!(DescriptorMemory, commands),
+                ENTRIES * ring.command_stride,
+            )
+            .map_err(DmaError::Fault)?;
+        let resp_addr = ring
+            .memory
+            .descriptors
+            .bus_address(
+                core::mem::offset_of!(DescriptorMemory, responses),
+                ENTRIES * ring.response_stride,
+            )
+            .map_err(DmaError::Fault)?;
         ring.regs.write_dma_ring_cmd_base_lo(cmd_addr);
         ring.regs.write_dma_ring_cmd_base_hi(0);
         ring.regs.write_dma_ring_resp_base_lo(resp_addr);
         ring.regs.write_dma_ring_resp_base_hi(0);
         ring.regs.write_dma_ring_cr_setup(ENTRIES as u32);
         // Strides were all validated before programming any DMA base.
-        let status_addr = dma_address(
-            // SAFETY: the claim owns this descriptor array; no reference escapes.
-            unsafe { addr_of_mut!((*ring.memory.descriptors).ibi_status).cast() },
-            IBI_STATUS_RING_ENTRIES * ring.ibi_stride,
-        )?;
-        let data_addr = dma_address(ring.memory.ibi_data, IBI_CHUNK_SIZE * IBI_CHUNK_POOL_SIZE)?;
+        let status_addr = ring
+            .memory
+            .descriptors
+            .bus_address(
+                core::mem::offset_of!(DescriptorMemory, ibi_status),
+                IBI_STATUS_RING_ENTRIES * ring.ibi_stride,
+            )
+            .map_err(DmaError::Fault)?;
+        let data_addr = ring
+            .memory
+            .ibi_data
+            .bus_address(0, IBI_CHUNK_SIZE * IBI_CHUNK_POOL_SIZE)
+            .map_err(DmaError::Fault)?;
         ring.regs.write_dma_ring_ibi_status_base_lo(status_addr);
         ring.regs.write_dma_ring_ibi_status_base_hi(0);
         ring.regs.write_dma_ring_ibi_data_base_lo(data_addr);
@@ -490,17 +504,16 @@ impl Ring {
             .checked_add(3)
             .ok_or(DmaError::Fault("DMA payload length overflow"))?
             & !3;
-        let offset = payload_offset(
-            &self.commands.payloads,
-            aligned,
-            self.memory.payload_capacity,
-        )
-        .ok_or(DmaError::Fault("DMA payload DMA memory exhausted"))?;
+        let offset = payload_offset(&self.commands.payloads, aligned, self.memory.payload.len())
+            .ok_or(DmaError::Fault("DMA payload DMA memory exhausted"))?;
         // SAFETY: payload_offset validated this allocation within our claimed
         // DMA memory pool; hardware cannot own a second allocation in this slot.
-        let pointer = unsafe { self.memory.payload.add(offset) };
+        let pointer = unsafe { self.memory.payload.cpu_ptr().add(offset) };
         if len != 0 {
-            dma_address(pointer, len)?;
+            self.memory
+                .payload
+                .address_of(pointer, len)
+                .map_err(DmaError::Fault)?;
         }
         *self
             .commands
@@ -513,14 +526,14 @@ impl Ring {
         Ok(pointer)
     }
 
-    // CPU pointers only: bus address translation remains in dma_address().
+    // CPU pointers only; device addresses come from platform-mapped buffers.
     // Callers validate ring slots before accessing these descriptors.
     fn command_ptr(&self, slot: usize) -> *mut u32 {
         debug_assert!(slot < ENTRIES);
         // SAFETY: callers bound slot to the ring; initialization validated
         // hardware stride against the corresponding claimed descriptor storage.
         unsafe {
-            addr_of_mut!((*self.memory.descriptors).commands)
+            addr_of_mut!((*self.memory.descriptor_ptr()).commands)
                 .cast::<u8>()
                 .add(slot * self.command_stride)
                 .cast::<u32>()
@@ -532,7 +545,7 @@ impl Ring {
         // SAFETY: callers bound slot to the ring; initialization validated
         // hardware stride against the corresponding claimed descriptor storage.
         unsafe {
-            addr_of_mut!((*self.memory.descriptors).responses)
+            addr_of_mut!((*self.memory.descriptor_ptr()).responses)
                 .cast::<u8>()
                 .add(slot * self.response_stride)
                 .cast::<u32>()
@@ -641,7 +654,11 @@ impl Ring {
         let buffer = self
             .allocate_payload(start, rx.len())
             .map_err(I3cHciError::Dma)?;
-        let address = dma_address(buffer, rx.len()).map_err(|_| I3cHciError::InvalidArgs)?;
+        let address = self
+            .memory
+            .payload
+            .address_of(buffer, rx.len())
+            .map_err(|_| I3cHciError::InvalidArgs)?;
         let mut responses = [core::ptr::null_mut::<u32>(); 2];
         for (index, (slot, command, data)) in
             [(start, first, &[0u8; 8][..]), (assign, second, &[][..])]
@@ -899,7 +916,10 @@ impl Ring {
         let address = if data.is_empty() {
             0
         } else {
-            dma_address(buffer, data.len())?
+            self.memory
+                .payload
+                .address_of(buffer, data.len())
+                .map_err(DmaError::Fault)?
         };
         let words = Self::prepare_dma_command_words(command, read, data, address);
         let result = self.transfer_raw(command, tid, &words[..command.words().len() + 3])?;
@@ -1340,7 +1360,10 @@ impl Ring {
         let addr = if data.is_empty() {
             0
         } else {
-            dma_address(tx, data.len())?
+            self.memory
+                .payload
+                .address_of(tx, data.len())
+                .map_err(DmaError::Fault)?
         };
         let resp = self.response_ptr(slot);
         // HCI v1 target: one command word and three data-buffer words.
@@ -1372,7 +1395,7 @@ impl Ring {
         // SAFETY: callers validate the ring index; initialization validated the
         // status stride against the claimed IBI descriptor storage.
         unsafe {
-            addr_of_mut!((*self.memory.descriptors).ibi_status)
+            addr_of_mut!((*self.memory.descriptor_ptr()).ibi_status)
                 .cast::<u8>()
                 .add(index * self.ibi_stride)
                 .cast::<u32>()
@@ -1381,7 +1404,7 @@ impl Ring {
 
     /// Copy from the circular chunk pool before returning ownership to hardware.
     fn copy_ibi_data(&self, output: &mut [u8]) {
-        let base = self.memory.ibi_data;
+        let base = self.memory.ibi_data.cpu_ptr();
         for (i, byte) in output.iter_mut().enumerate() {
             let offset = (self.ibi.ibi_chunk_ptr * IBI_CHUNK_SIZE + i)
                 % (IBI_CHUNK_POOL_SIZE * IBI_CHUNK_SIZE);
@@ -1431,7 +1454,8 @@ impl Ring {
                 // backing allocation were validated during initialization.
                 unsafe { read_volatile(self.ibi_status_ptr(index)) }
             },
-        )? else {
+        )?
+        else {
             return Ok(None);
         };
         let ptr = self.ibi_status_ptr(idx);

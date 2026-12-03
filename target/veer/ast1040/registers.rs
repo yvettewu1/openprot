@@ -12,8 +12,8 @@
 use core::{cell::Cell, marker::PhantomData};
 use critical_section::Mutex;
 
-mod dma_memory;
 pub use dma_memory::HyperRamReport;
+use ssmcu_dma_memory as dma_memory;
 
 const HCI01_RESET_CLOCK_MASK: u32 = 0x0003_0000;
 const I3C_DMA_RESET_MASK: u32 = 1 << 31;
@@ -37,7 +37,7 @@ impl HyperRamBoard {
             } else {
                 Some(Self {
                     attempted: false,
-                    memory: dma_memory::DmaMemory::new(),
+                    memory: dma_memory::DmaMemory::take()?,
                     _not_send_sync: PhantomData,
                 })
             }
@@ -59,7 +59,8 @@ impl HyperRamBoard {
         // SAFETY: this standalone board claim owns the ROM-started MCI watchdog.
         // The kernel timer uses separate registers; no watchdog service is active.
         unsafe { veer_wdt::Wdt::new(kernel_config::MCI_BASE) }.stop();
-        self.memory.prepare_cpu()
+        // SAFETY: the caller guarantees exclusive memory and cache ownership.
+        unsafe { self.memory.prepare_cpu() }
     }
 
     /// Borrow the checked CPU window for one synchronous test callback.
@@ -74,7 +75,9 @@ impl HyperRamBoard {
     /// Restore the original LSU C selector; keep cache bypass and the board claim.
     /// No HCI/DMA engine was enabled by this session.
     pub fn stop(&mut self) -> Result<(), &'static str> {
-        self.memory.finish()
+        // SAFETY: this owner never published DMA readiness; the exclusive
+        // scratch callback has ended before stop can borrow the board.
+        unsafe { self.memory.finish() }
     }
 }
 
@@ -105,7 +108,7 @@ impl LoopbackBoard {
             } else {
                 Some(Self {
                     dma_prepared: false,
-                    memory: dma_memory::DmaMemory::new(),
+                    memory: dma_memory::DmaMemory::take()?,
                     _not_send_sync: PhantomData,
                 })
             }
@@ -132,7 +135,13 @@ impl LoopbackBoard {
         self.prepare_internal(true);
         // The caller must stop the board even if memory setup fails partway.
         // Keep ownership until stop() confirms reset and restores the LSU window.
-        self.memory.prepare()
+        // SAFETY: prepare_dma's caller owns all memory/DMA clients until stop.
+        unsafe { self.memory.prepare() }
+    }
+
+    /// Mapping provider for HCI; memory setup must complete before ring init.
+    pub fn hci_dma_memory(&self) -> dma_memory::HciDmaMapper<'_> {
+        self.memory.hci()
     }
 
     fn prepare_internal(&mut self, dma: bool) {
@@ -199,11 +208,19 @@ impl LoopbackBoard {
         }
     }
 
-    /// Final stop on success and every error path, after session borrows end.
+    /// Final stop on success and every error path.
     /// Keep the claim: a second setup must not silently race another owner.
-    pub fn stop(&mut self) -> Result<(), &'static str> {
+    ///
+    /// # Safety
+    /// All HCI sessions, rings and CPU users of mapped DMA buffers must have
+    /// ended, and any ISR accessing them must be detached. Rings own static
+    /// buffers without borrowing this board, so a mutable board borrow alone
+    /// cannot prove this. Reset stops hardware but cannot invalidate a live
+    /// software handle safely. A failed ring stop is permitted after its handle
+    /// is dropped: confirmed reset below provides the final hardware quiescence.
+    pub unsafe fn stop(&mut self) -> Result<(), &'static str> {
         if self.dma_prepared {
-            ssmcu_dma_region::revoke();
+            self.memory.revoke();
         }
         // SAFETY: the board's PAC supplies the SCU register block and this token
         // retains exclusive ownership. Assert reset before gating the two ports.
@@ -229,8 +246,10 @@ impl LoopbackBoard {
                 core::hint::spin_loop();
             }
             if reset {
-                // Restore only after reset readback confirms all DMA users stopped.
-                self.memory.finish()
+                // SAFETY: stop's caller guarantees that software users ended.
+                // Reset readback confirms all owned HCI/DMA engines stopped,
+                // including failed ring stops.
+                unsafe { self.memory.finish() }
             } else {
                 // Retain the mapping, cache bypass and board claim. Hardware may
                 // still own memory; the caller must not report a successful stop.

@@ -168,10 +168,6 @@ pub const TARGET_BUS: u8 = 1;
 const BOARD_IO_MODE: IoMode = IoMode::Pio;
 const BOARD_DMA_PAYLOAD_BYTES: usize = 4096;
 
-/// HCI DMA address for the reserved HyperRAM pool. The board must prepare
-/// the LSU mapping and cache policy before the driver can allocate from it.
-pub const DMA_BUS_BASE: Option<u32> = Some(ssmcu_dma_region::BUS_BASE);
-
 /// Board roles, identities, timing and reserved transport resources.
 /// Firmware engineers edit this table for their board/application. Slots 2..7
 /// are disabled by default; unused/unavailable hardware must stay disabled.

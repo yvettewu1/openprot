@@ -19,18 +19,27 @@ SCU pin/clock/reset setup and the loader UART currently live in the board's
 remain in the platform/linker configuration; those are separate from the
 ASPEED peripheral PAC. See the [MMIO policy](../MMIO.md).
 
-The [HyperRAM driver](hyperram.rs) is a separate no_std crate,
+The [HyperRAM driver](hyperram.rs) controls AST1040's shared internal
+HyperRAM; initialization is not specific to SSMCU access. The existing CM4 I3C
+tests inherit usable HyperRAM from their boot environment. See the
+[address views and initialization responsibilities](../README.md#ast1040-hyperram-address-views).
+
+It is a separate no_std crate,
 aspeed_hyperram, built by :hyperram. It owns controller reset/timing, PHY
 calibration, OTP-controlled ECC setup, warm-state preservation and bounded
 scratch-memory qualification. [Its private boundary](hyperram/registers.rs)
 contains the typed reference HYPERARB/HYPERCSR layouts missing from the PAC;
 SCU accesses use the PAC directly.
 
-The [board memory setup](../dma_memory.rs) retains LSU mapping, cache policy,
+The independent [platform DMA memory library](../dma_memory.rs), built by
+//target/veer/ast1040:dma_memory, retains LSU mapping, cache policy,
 the reservation from [dma_region.rs](../dma_region.rs), readiness publication
 and cleanup ordering. The driver has no dependency on the DMA allocator, HCI
 or Pigweed. It accepts an exclusive scratch slice instead of knowing the
-board's CPU/bus aliases. Existing test APIs and logs are unchanged.
+board's CPU/bus aliases. Test entry points and expected logs are unchanged.
+HCI receives a generic DmaMapper at ring initialization and stores bounded
+DmaBuffer views for descriptors, IBI data and payloads. It retains static storage
+and ownership; all HyperRAM address knowledge stays in the platform library.
 
 The [standalone HyperRAM memory test](../tests/hyperram/kernel/README.md)
 runs this driver without I3C or DMA, then checks word/address patterns and

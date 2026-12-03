@@ -5,17 +5,20 @@
 
 /* Linker script for ASPEED AST10x0 (ARMv7-M / Cortex-M4)
  *
- * The AST10x0 is a RAM-based (non-XIP) target. Unlike flash-based targets,
- * all code and data reside in SRAM. The memory regions are:
- *   - VECTOR_TABLE: Vector table at start of SRAM (0x00000000)
- *   - FLASH: Code section in SRAM (named "FLASH" for linker compatibility)
- *   - RAM: Data section in SRAM (after code)
+ * This RAM-based (non-XIP) target loads code and data into memory:
+ *   - VECTOR_TABLE: Vector table at CPU address zero
+ *   - FLASH: Code region (legacy name retained for linker compatibility)
+ *   - RAM: Data region (after code)
+ * AST1040 CM4 uses internal HyperRAM for these low-address ranges; SRAM-based
+ * AST10x0 parts have their own physical memory layout. Region names do not
+ * select the memory type or initialize its controller.
  *
  * This linker script is compatible with both XIP and non-XIP configurations
  * because it uses template variables for addresses and sizes.
  *
- * TODO(ast10x0): Verify SRAM size against production hardware datasheet.
- * The upstream ast1030 reference uses 768 KB SRAM total.
+ * Check each part's memory map when selecting sizes. The upstream AST1030
+ * reference uses 768 KB SRAM; AST1040 has 16 MiB internal HyperRAM. These
+ * configured image/DMA budgets do not describe the entire physical memory.
  */
 
 /* Note: This technically doesn't set the firmware's entry point. Setting the
@@ -27,20 +30,20 @@ ENTRY(Reset)
 
 MEMORY
 {
-  /* Vector Table (typically in flash) */
+  /* Vector table at the configured CPU address. */
   VECTOR_TABLE(rx) : ORIGIN = {{arch.vector_table_start_address | hex}},
                      LENGTH = {{arch.vector_table_size_bytes}}
-  /* Internal Flash */
+  /* Loaded code region; FLASH is a compatibility label. */
   FLASH(rx) : ORIGIN = {{kernel.flash_start_address | hex}},
               LENGTH = {{kernel.flash_size_bytes}}
-  /* Internal SRAM (cached window: 0x00000000 – 0x0009FFFF) */
+  /* Data region; physical memory and cache policy depend on the part. */
   RAM(rwx) : ORIGIN = {{kernel.ram_start_address | hex}},
              LENGTH = {{kernel.ram_size_bytes}}
 
-  /* Non-cached SRAM window (hardware alias of the top 128 KB of SRAM,
-   * 0x000A0000 – 0x000BFFFF). DMA masters on the AST1060 see coherent
-   * data only through this window. Statics tagged with
-   * #[unsafe(link_section = ".ram_nc")] must be placed here.
+  /* Reserved DMA memory at 0x000A0000..0x000C0000 (end exclusive).
+   * On AST1040 this is internal HyperRAM, with identical CM4/HCI addresses.
+   * RAM_NC is a legacy name: board cache setup must establish DMA coherency.
+   * Statics tagged with #[unsafe(link_section = ".ram_nc")] go here.
    */
   RAM_NC(rw) : ORIGIN = 0x000A0000, LENGTH = 128K
 

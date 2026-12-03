@@ -4,14 +4,16 @@
 
 //! Shared memory contract for the standalone SSMCU HCI DMA image.
 //! CPU accesses use the C-window with LSU selector 0. This bring-up test uses
-//! the HyperRAM byte offset as the HCI DMA address. Controller DMA is validated;
-//! target DMA validation is in progress.
+//! the hardware-validated HyperRAM byte offset as the HCI DMA address.
+//! Only the platform memory library consumes this layout and readiness gate.
 //! These constants do not translate peripheral/PAC addresses.
 
 use core::cell::Cell;
 use critical_section::Mutex;
 
-// Reserve 128 KiB at offset 1 MiB, below the 14 MiB ECC usable limit.
+// Reserve 128 KiB of internal HyperRAM at offset 1 MiB, below the 14 MiB
+// ECC usable limit. CM4 would see this pool at 0x00100000, as does HCI;
+// SSMCU LSU uses 0xc0100000 with selector zero. MCU SRAM is separate.
 // Keep the linker HCI_DMA region in sync; validate it before any RAM access.
 pub const CPU_BASE: usize = 0xc010_0000;
 // HCI DMA address for this test; distinct from the SoC MBUS system address.

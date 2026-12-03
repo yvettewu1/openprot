@@ -1,8 +1,11 @@
 /* Licensed under the Apache-2.0 license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Complete SRAM image: Boot -> cortex-m-rt Reset -> pw_kernel.
+ * Complete CM4 HyperRAM image: Boot -> cortex-m-rt Reset -> pw_kernel.
  * .data is stored in the binary at its LMA and copied by Reset to RAM.
+ * AST1040 CM4 code/data and DMA storage here are internal HyperRAM.
+ * The loader must make it usable before loading/executing this image.
+ * DMA uses HyperRAM offsets, identical to the CM4 CPU addresses.
  * The existing bare-metal linker script and startup remain unchanged.
  */
 ENTRY(Boot)

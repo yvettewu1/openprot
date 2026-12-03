@@ -49,10 +49,7 @@ rust_library(
 
 rust_library(
     name = "registers",
-    srcs = [
-        "dma_memory.rs",
-        "registers.rs",
-    ],
+    srcs = ["registers.rs"],
     crate_root = "registers.rs",
     crate_name = "ssmcu_board",
     edition = "2024",
@@ -60,11 +57,9 @@ rust_library(
     target_compatible_with = TARGET_COMPATIBLE_WITH,
     deps = [
         ":config",
-        ":dma_region",
+        ":dma_memory",
         ":pac",
-        "//target/veer/ast1040/peripherals:hyperram",
         "//target/veer/peripherals:wdt",
-        "//third_party/caliptra:crate_tock-registers",
         "@rust_crates//:critical-section",
     ],
 )
@@ -113,4 +108,20 @@ rust_library(
     edition = "2024",
     target_compatible_with = TARGET_COMPATIBLE_WITH,
     deps = ["@rust_crates//:critical-section"],
+)
+
+# Platform memory preparation and device-specific DMA mapping, independent of HCI.
+rust_library(
+    name = "dma_memory",
+    srcs = ["dma_memory.rs"],
+    crate_name = "ssmcu_dma_memory",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":dma_region",
+        "//hal/dma",
+        "//target/veer/ast1040/peripherals:hyperram",
+        "//third_party/caliptra:crate_tock-registers",
+        "@rust_crates//:critical-section",
+    ],
 )

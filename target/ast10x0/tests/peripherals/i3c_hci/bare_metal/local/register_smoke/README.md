@@ -12,6 +12,6 @@ Pure encoding, configuration parsing and validation checks now live in
 `../driver_logic`; they are not repeated here. Register access intentionally
 uses the PAC-backed register API because registers are the subject of this test.
 
-The shared [`bare_metal/runtime.ld`](../../runtime.ld) and runtime provide SRAM startup and plain
+The shared [`bare_metal/runtime.ld`](../../runtime.ld) and runtime provide CM4 HyperRAM startup and plain
 UART PASS/FAIL reporting. Load at address zero using the vector table, with the
 board loader's UART configuration in place. No kernel is needed.

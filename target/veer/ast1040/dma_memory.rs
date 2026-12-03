@@ -1,16 +1,20 @@
 // Licensed under the Apache-2.0 license
 // SPDX-License-Identifier: Apache-2.0
+#![no_std]
 
-//! Board-owned DMA memory preparation. Only this module changes the SSMCU LSU
+//! Platform-owned DMA memory preparation. Only this library changes the SSMCU LSU
 //! C-window/cache policy or publishes the reserved pool to HCI. HyperRAM
 //! controller setup is delegated to the independent peripheral driver.
 
+use core::{cell::Cell, marker::PhantomData};
+use critical_section::Mutex;
+use openprot_hal_dma::{DmaBuffer, DmaMapper};
 use ssmcu_dma_region::{BUS_BASE, CPU_BASE, SIZE};
 use tock_registers::interfaces::{Readable, Writeable};
 use tock_registers::register_structs;
 use tock_registers::registers::ReadWrite;
 
-type Result<T> = core::result::Result<T, &'static str>;
+pub type Result<T> = core::result::Result<T, &'static str>;
 
 const SOC_BASE: usize = 0x1000_0000;
 const _: () = assert!(CPU_BASE % 64 == 0 && SIZE % 64 == 0 && SIZE >= 64 * 1024);
@@ -42,19 +46,36 @@ pub struct HyperRamReport {
     pub phy1: u32,
 }
 
-/// Constructed only by a single-use LoopbackBoard or HyperRamBoard token.
-pub(super) struct DmaMemory {
+static CLAIMED: Mutex<Cell<bool>> = Mutex::new(Cell::new(false));
+
+/// Single-use platform memory owner. Drop deliberately leaves mapping and cache
+/// settings intact; explicit finish requires all memory/DMA clients stopped.
+pub struct DmaMemory {
+    preparation_started: bool,
     original_lsu: Option<u32>,
     controller: Option<aspeed_hyperram::HyperRam>,
     cpu_ready: bool,
+    _not_send_sync: PhantomData<*const ()>,
 }
 
 impl DmaMemory {
-    pub(super) const fn new() -> Self {
+    pub fn take() -> Option<Self> {
+        critical_section::with(|cs| {
+            if CLAIMED.borrow(cs).replace(true) {
+                None
+            } else {
+                Some(Self::new())
+            }
+        })
+    }
+
+    const fn new() -> Self {
         Self {
+            preparation_started: false,
             original_lsu: None,
             controller: None,
             cpu_ready: false,
+            _not_send_sync: PhantomData,
         }
     }
 
@@ -64,20 +85,34 @@ impl DmaMemory {
         unsafe { &*(SOC_BASE as *const Soc) }
     }
 
-    pub(super) fn prepare(&mut self) -> Result<HyperRamReport> {
+    /// Prepare memory for DMA clients.
+    ///
+    /// # Safety
+    /// The image runs in MCU SRAM and exclusively owns HyperRAM, LSU/cache
+    /// policy and all external memory clients, with no inherited dirty data.
+    /// Keep this ownership until finish; call finish even on preparation error.
+    pub unsafe fn prepare(&mut self) -> Result<HyperRamReport> {
         self.prepare_internal(true)
     }
 
-    pub(super) fn prepare_cpu(&mut self) -> Result<HyperRamReport> {
+    /// Prepare CPU-only scratch memory without exposing it to DMA.
+    ///
+    /// # Safety
+    /// Same exclusive memory/cache ownership as prepare; no DMA client may run.
+    pub unsafe fn prepare_cpu(&mut self) -> Result<HyperRamReport> {
         self.prepare_internal(false)
     }
 
     fn prepare_internal(&mut self, publish_dma: bool) -> Result<HyperRamReport> {
-        self.cpu_ready = false;
-        ssmcu_dma_region::revoke();
-        if self.original_lsu.is_some() {
+        // Reject repeated preparation before changing readiness, including after
+        // a partial failure or finish. Existing mapped users must not be revoked
+        // by an unsuccessful attempt to prepare the same owner again.
+        if self.preparation_started {
             return Err("HyperRAM preparation is single-use");
         }
+        self.preparation_started = true;
+        self.cpu_ready = false;
+        ssmcu_dma_region::revoke();
         if !ssmcu_dma_region::validate_layout() {
             return Err("HyperRAM linker/configuration mismatch");
         }
@@ -112,6 +147,8 @@ impl DmaMemory {
                 SIZE / core::mem::size_of::<u32>(),
             )
         };
+        // HyperRAM controller/PHY setup is shared by all masters. The LSU/cache
+        // setup above is SSMCU-specific; initialize() reuses a warm controller.
         let status = controller.initialize(scratch)?;
         let report = HyperRamReport {
             reused: status.reused,
@@ -136,7 +173,7 @@ impl DmaMemory {
         Ok(report)
     }
 
-    pub(super) fn with_cpu_memory<R>(
+    pub fn with_cpu_memory<R>(
         &mut self,
         test: impl FnOnce(&mut [core::mem::MaybeUninit<u32>]) -> R,
     ) -> Result<R> {
@@ -176,8 +213,24 @@ impl DmaMemory {
         Ok(())
     }
 
-    /// Call after HCI/DMA reset, or for a CPU-only session that never enabled DMA.
-    pub(super) fn finish(&mut self) -> Result<()> {
+    /// Prevent new mappings while the board stops DMA clients.
+    pub fn revoke(&self) {
+        ssmcu_dma_region::revoke();
+    }
+
+    /// Supply the verified HCI address view. Other DMA initiators require their
+    /// own platform mapping; this offset is not a universal peripheral address.
+    pub fn hci(&self) -> HciDmaMapper<'_> {
+        HciDmaMapper { memory: self }
+    }
+
+    /// Restore the CPU mapping while retaining cache bypass and the claim.
+    ///
+    /// # Safety
+    /// All mapped-buffer users must have ended. Every DMA engine using this
+    /// memory must be confirmed stopped/reset, including after failed shutdown.
+    /// A CPU-only session may finish after its scratch callback returns.
+    pub unsafe fn finish(&mut self) -> Result<()> {
         self.cpu_ready = false;
         ssmcu_dma_region::revoke();
         fence();
@@ -205,4 +258,140 @@ fn fence() {
     };
     #[cfg(not(target_arch = "riscv32"))]
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// HCI-specific mapping supplied to device-independent driver interfaces.
+pub struct HciDmaMapper<'a> {
+    memory: &'a DmaMemory,
+}
+
+// SAFETY: the single-use owner establishes and validates uncached HyperRAM
+// before publishing readiness. Dropping it never invalidates the mapping;
+// unsafe finish requires all clients ended and all DMA stopped/reset.
+unsafe impl DmaMapper for HciDmaMapper<'_> {
+    fn map(&self, cpu: *mut u8, len: usize) -> openprot_hal_dma::Result<DmaBuffer> {
+        if self.memory.original_lsu.is_none() || !ssmcu_dma_region::is_ready() {
+            return Err("HyperRAM DMA memory is not prepared");
+        }
+        if !ssmcu_dma_region::validate_layout() {
+            return Err("HyperRAM linker/configuration mismatch");
+        }
+        let end = CPU_BASE
+            .checked_add(SIZE)
+            .ok_or("HyperRAM reservation overflows")?;
+        let address = mapped_address(cpu as usize, len, CPU_BASE, end, BUS_BASE)?;
+        DmaBuffer::from_mapping(cpu, address, len)
+    }
+}
+
+fn mapped_address(
+    start: usize,
+    len: usize,
+    region_start: usize,
+    region_end: usize,
+    bus_base: u32,
+) -> Result<u32> {
+    let size = region_end
+        .checked_sub(region_start)
+        .filter(|size| *size != 0)
+        .ok_or("invalid DMA linker reservation")?;
+    if region_start % 64 != 0 || bus_base % 64 != 0 {
+        return Err("DMA memory window must be 64-byte aligned");
+    }
+    // Validate the full window, including its final byte, not only this buffer.
+    let last = u32::try_from(size.saturating_sub(1))
+        .map_err(|_| "DMA memory window exceeds 32-bit addressing")?;
+    bus_base
+        .checked_add(last)
+        .ok_or("DMA bus window overflows")?;
+    let end = start.checked_add(len).ok_or("DMA buffer range overflows")?;
+    if start < region_start || start >= region_end || end > region_end {
+        return Err("DMA allocation is outside reserved HyperRAM");
+    }
+    let offset = start
+        .checked_sub(region_start)
+        .and_then(|offset| u32::try_from(offset).ok())
+        .ok_or("DMA buffer offset overflows")?;
+    bus_base.checked_add(offset).ok_or("DMA address overflow")
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::{DmaMapper, DmaMemory, mapped_address};
+
+    #[test]
+    fn mapping_before_preparation_is_rejected_without_memory_access() {
+        let memory = DmaMemory::new();
+        assert!(
+            memory
+                .hci()
+                .map(ssmcu_dma_region::CPU_BASE as *mut u8, 64)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn repeated_preparation_leaves_existing_state_untouched() {
+        let mut memory = DmaMemory::new();
+        memory.preparation_started = true;
+        memory.original_lsu = Some(0x1234_5678);
+        memory.cpu_ready = true;
+        // The repeat guard must return before readiness, cache or MMIO access.
+        assert!(matches!(
+            memory.prepare_internal(true),
+            Err("HyperRAM preparation is single-use")
+        ));
+        assert_eq!(memory.original_lsu, Some(0x1234_5678));
+        assert!(memory.cpu_ready);
+
+        // Finishing clears original_lsu, but must not allow reinitialization.
+        memory.original_lsu = None;
+        memory.cpu_ready = false;
+        assert!(matches!(
+            memory.prepare_internal(false),
+            Err("HyperRAM preparation is single-use")
+        ));
+        assert_eq!(memory.original_lsu, None);
+        assert!(!memory.cpu_ready);
+    }
+
+    #[test]
+    fn maps_only_complete_allocations_in_the_reserved_window() {
+        // Synthetic addresses; this test does not assert an AST1040 bus map.
+        assert_eq!(
+            mapped_address(0x1000, 64, 0x1000, 0x2000, 0x8000),
+            Ok(0x8000)
+        );
+        assert_eq!(
+            mapped_address(0x1ffc, 4, 0x1000, 0x2000, 0x8000),
+            Ok(0x8ffc)
+        );
+        assert!(mapped_address(0x0ffc, 4, 0x1000, 0x2000, 0x8000).is_err());
+        assert!(mapped_address(0x1ffc, 5, 0x1000, 0x2000, 0x8000).is_err());
+        assert!(mapped_address(0x2000, 0, 0x1000, 0x2000, 0x8000).is_err());
+    }
+
+    #[test]
+    fn maps_cpu_hyperram_to_the_hci_dma_window() {
+        let cpu = ssmcu_dma_region::CPU_BASE;
+        let bus = ssmcu_dma_region::BUS_BASE;
+        let end = cpu + ssmcu_dma_region::SIZE;
+        assert_eq!(mapped_address(cpu, 64, cpu, end, bus), Ok(bus));
+        assert_eq!(
+            mapped_address(cpu + 0x400, 4, cpu, end, bus),
+            Ok(bus + 0x400)
+        );
+        assert!(mapped_address(0x21c6_0000, 4, cpu, end, bus).is_err());
+        assert!(mapped_address(bus as usize, 4, cpu, end, bus).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_windows_and_arithmetic_overflow() {
+        assert!(mapped_address(0x1000, 4, 0x1000, 0x1000, 0x8000).is_err());
+        assert!(mapped_address(0x1000, 4, 0x1000, 0x0800, 0x8000).is_err());
+        assert!(mapped_address(0x1001, 4, 0x1001, 0x2000, 0x8000).is_err());
+        assert!(mapped_address(0x1000, 4, 0x1000, 0x2000, 0x8001).is_err());
+        assert!(mapped_address(0x1000, 4, 0x1000, 0x2000, 0xffff_ffc0).is_err());
+        assert!(mapped_address(0x1000, usize::MAX, 0x1000, 0x2000, 0x8000).is_err());
+    }
 }

@@ -742,10 +742,19 @@ pub struct Controller<'a, Y: FnMut(u32), const N: usize> {
 }
 
 impl<'a, Y: FnMut(u32), const N: usize> Controller<'a, Y, N> {
-    /// Attach using the firmware-selected command rate and timeout.
+    /// Attach a PIO session using firmware timing; DMA uses from_configured_core_with_memory.
     pub fn from_configured_core<F: FnMut(u32)>(
         core: &'a mut I3cHciCore<F>,
         yield_us: Y,
+    ) -> Result<Self> {
+        Self::from_configured_core_with_memory(core, yield_us, None)
+    }
+
+    /// Attach with a platform mapper for DMA, or None for PIO.
+    pub fn from_configured_core_with_memory<F: FnMut(u32)>(
+        core: &'a mut I3cHciCore<F>,
+        yield_us: Y,
+        memory: Option<&dyn openprot_hal_dma::DmaMapper>,
     ) -> Result<Self> {
         let config = core.board_config().ok_or(I3cHciError::InvalidArgs)?;
         if !matches!(config.role, super::config::BusRole::Controller { .. })
@@ -754,16 +763,29 @@ impl<'a, Y: FnMut(u32), const N: usize> Controller<'a, Y, N> {
         {
             return Err(I3cHciError::InvalidArgs);
         }
-        Self::new(core, config.scl_hz, yield_us).map(|bus| bus.with_poll_budget(config.poll_budget))
+        Self::new_with_memory(core, config.scl_hz, yield_us, memory)
+            .map(|bus| bus.with_poll_budget(config.poll_budget))
     }
 
     /// Attach to an initialized, idle primary before discovery. The core's
-    /// command capability and selected transport are applied automatically.
+    /// command capability is applied automatically. DMA uses new_with_memory.
     /// scl_hz selects command timing; board setup must configure matching PHY.
     pub fn new<F: FnMut(u32)>(
         core: &'a mut I3cHciCore<F>,
         scl_hz: u32,
         yield_us: Y,
+    ) -> Result<Self> {
+        Self::new_with_memory(core, scl_hz, yield_us, None)
+    }
+
+    /// DMA requires a prepared platform mapper; PIO does not map memory.
+    /// Keep the mapping valid until session handles end and hardware is
+    /// confirmed stopped/reset, including after a failed shutdown.
+    pub fn new_with_memory<F: FnMut(u32)>(
+        core: &'a mut I3cHciCore<F>,
+        scl_hz: u32,
+        yield_us: Y,
+        memory: Option<&dyn openprot_hal_dma::DmaMapper>,
     ) -> Result<Self> {
         let format = core.command_descriptor().ok_or(I3cHciError::InvalidArgs)?;
         let mode = core.selected_io().ok_or(I3cHciError::InvalidArgs)?;
@@ -779,7 +801,10 @@ impl<'a, Y: FnMut(u32), const N: usize> Controller<'a, Y, N> {
         let mut master = I3cHciMaster::new(core.regs(), core.sections(), scl_hz, yield_us)
             .with_command_descriptor(format);
         if mode == IoMode::Dma {
-            master = master.with_dma(Ring::init(core).map_err(I3cHciError::from)?)?;
+            let mapper = memory.ok_or(I3cHciError::Dma(super::error::DmaError::Fault(
+                "DMA requires a platform memory mapper",
+            )))?;
+            master = master.with_dma(Ring::init(core, mapper).map_err(I3cHciError::from)?)?;
         }
         Self::from_master(master)
     }

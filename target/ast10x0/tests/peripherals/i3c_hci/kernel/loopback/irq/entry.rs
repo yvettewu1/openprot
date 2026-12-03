@@ -3,14 +3,14 @@
 #![no_std]
 #![no_main]
 
-//! SRAM-image handoff into Pigweed. Boot runs before cortex-m-rt initializes
+//! CM4 HyperRAM-image handoff into Pigweed. Boot runs before cortex-m-rt initializes
 //! RAM; the same loader contract as the bare-metal tests applies.
 use arch_arm_cortex_m::Arch;
 
 // SAFETY: Boot is the image reset vector. It owns the core before Rust runs,
 // masks inherited interrupts and resets CPU stack/MPU state before Rust runs.
 // The pre-init hook below disables cache before initializing kernel data. No live kernel or DMA
-// session may coexist with loading this whole replacement SRAM image.
+// session may coexist with loading this whole replacement HyperRAM image.
 core::arch::global_asm!(
     r#"
     .syntax unified
@@ -67,9 +67,9 @@ unsafe fn pre_init() {
     // the SCU before any Rust driver or kernel task exists.
     let scu = unsafe { ast1080_pac::Scu::steal() };
     // SAFETY: these are the same G2 cache-disable values used by the working
-    // I3C board setup. Apply them before initializing kernel-owned SRAM.
+    // I3C board setup. Apply them before initializing kernel-owned HyperRAM.
     scu.scu910().write(|w| unsafe { w.bits(0) });
-    // SAFETY: disable the G2 SRAM/DRAM cache controls before kernel RAM setup.
+    // SAFETY: disable the G2 CM4 cache controls before kernel RAM setup.
     scu.scu918().write(|w| unsafe { w.bits(0) });
     cortex_m::asm::dsb();
     cortex_m::asm::isb();

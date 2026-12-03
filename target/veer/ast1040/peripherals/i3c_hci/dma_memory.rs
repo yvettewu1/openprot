@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! DMA storage, hardware-stride validation and exclusive per-bus allocation.
 use super::super::config::{
-    BUSES, DMA_BUS_BASE, DMA_INSTANCE_COUNT, DMA_TOTAL_PAYLOAD_BYTES, dma_index, dma_payload_offset,
+    BUSES, DMA_INSTANCE_COUNT, DMA_TOTAL_PAYLOAD_BYTES, dma_index, dma_payload_offset,
 };
 use super::super::cpu::AtomicU32;
 use super::DmaError;
 use super::{DmaResult, ENTRIES, IBI_CHUNK_POOL_SIZE, IBI_CHUNK_SIZE, IBI_STATUS_RING_ENTRIES};
 use core::{cell::Cell, ptr::addr_of_mut, sync::atomic::Ordering};
+use openprot_hal_dma::{DmaBuffer, DmaMapper};
 // PAC exposes all three hardware structure-size fields as u8 byte counts.
 // Reserve the entire representable range rounded to a DWORD. Slot indexing
 // still uses the actual reported stride, never this static capacity.
@@ -68,15 +69,8 @@ pub(super) struct IbiDataMemory([u8; IBI_CHUNK_SIZE * IBI_CHUNK_POOL_SIZE]);
 #[repr(C, align(64))]
 struct PayloadMemory<const N: usize>([u8; N]);
 
-// Reserve descriptor/IBI storage for enabled nodes with DMA reservations. Every bus
-// receives a private pool segment and private descriptor ring regardless of role.
-const _: () = assert!(
-    DMA_INSTANCE_COUNT
-        * (core::mem::size_of::<DescriptorMemory>() + core::mem::size_of::<IbiDataMemory>())
-        + core::mem::size_of::<PayloadMemory<DMA_TOTAL_PAYLOAD_BYTES>>()
-        <= ssmcu_dma_region::SIZE
-);
-
+// The linker places static storage in the platform's DMA section. The mapper
+// validates every allocation before use; HCI knows no CPU or device base address.
 #[unsafe(link_section = ".dma_nc")]
 static mut DESCRIPTORS: [DescriptorMemory; DMA_INSTANCE_COUNT] =
     [const { DescriptorMemory::empty() }; DMA_INSTANCE_COUNT];
@@ -107,113 +101,44 @@ pub(super) fn validate_descriptor_stride(
     Ok(())
 }
 
-pub(super) fn dma_address(ptr: *const u8, len: usize) -> DmaResult<u32> {
-    if !ssmcu_dma_region::is_ready() {
-        return Err(DmaError::Fault("HyperRAM DMA memory is not prepared"));
-    }
-    let bus_base = DMA_BUS_BASE.ok_or(DmaError::Fault(
-        "SSMCU HCI DMA bus address is not configured",
-    ))?;
-    if !ssmcu_dma_region::validate_layout() || bus_base != ssmcu_dma_region::BUS_BASE {
-        return Err(DmaError::Fault("HyperRAM linker/configuration mismatch"));
-    }
-    let region_start = ssmcu_dma_region::CPU_BASE;
-    let region_end = region_start
-        .checked_add(ssmcu_dma_region::SIZE)
-        .ok_or(DmaError::Fault("HyperRAM reservation overflows"))?;
-    mapped_address(ptr as usize, len, region_start, region_end, bus_base)
-}
-
-fn mapped_address(
-    start: usize,
-    len: usize,
-    region_start: usize,
-    region_end: usize,
-    bus_base: u32,
-) -> DmaResult<u32> {
-    let size = region_end
-        .checked_sub(region_start)
-        .filter(|size| *size != 0)
-        .ok_or(DmaError::Fault("invalid DMA linker reservation"))?;
-    if region_start % 64 != 0 || bus_base % 64 != 0 {
-        return Err(DmaError::Fault("DMA memory window must be 64-byte aligned"));
-    }
-    // Validate the full window, including its final byte, not only this buffer.
-    let last = u32::try_from(size.saturating_sub(1))
-        .map_err(|_| DmaError::Fault("DMA memory window exceeds 32-bit addressing"))?;
-    bus_base
-        .checked_add(last)
-        .ok_or(DmaError::Fault("DMA bus window overflows"))?;
-    let end = start
-        .checked_add(len)
-        .ok_or(DmaError::Fault("DMA buffer range overflows"))?;
-    if start < region_start || start >= region_end || end > region_end {
+/// Validate that a provider describes exactly the driver-owned allocation.
+fn map_buffer(mapper: &dyn DmaMapper, cpu: *mut u8, len: usize) -> DmaResult<DmaBuffer> {
+    let buffer = mapper.map(cpu, len).map_err(DmaError::Fault)?;
+    if buffer.cpu_ptr() != cpu || buffer.len() != len {
         return Err(DmaError::Fault(
-            "DMA allocation is outside reserved HyperRAM",
+            "DMA mapper returned a different allocation",
         ));
     }
-    let offset = start
-        .checked_sub(region_start)
-        .and_then(|offset| u32::try_from(offset).ok())
-        .ok_or(DmaError::Fault("DMA buffer offset overflows"))?;
-    bus_base
-        .checked_add(offset)
-        .ok_or(DmaError::Fault("DMA address overflow"))
+    if cpu as usize % 64 != 0 || buffer.bus_address(0, len).map_err(DmaError::Fault)? % 64 != 0 {
+        return Err(DmaError::Fault("DMA buffers must be 64-byte aligned"));
+    }
+    Ok(buffer)
 }
 
-// A failed shutdown keeps the reservation: hardware may still access HyperRAM.
+// A failed shutdown keeps the reservation: hardware may still access memory.
 static CLAIMED: AtomicU32 = AtomicU32::new(0);
-pub(super) struct DmaMemory {
-    pub(super) descriptors: *mut DescriptorMemory,
-    pub(super) ibi_data: *mut u8,
-    pub(super) payload: *mut u8,
-    pub(super) payload_capacity: usize,
+
+struct DmaClaim {
     bit: u32,
     quiescent: Cell<bool>,
 }
-impl DmaMemory {
-    pub(super) fn claim(bus: usize) -> DmaResult<Self> {
-        // Reject before pointer construction or any ring/HyperRAM access.
-        if !ssmcu_dma_region::is_ready() {
-            return Err(DmaError::Fault("HyperRAM DMA memory is not prepared"));
-        }
-        let index = dma_index(bus).ok_or(DmaError::Fault(
-            "bus has no DMA resources in board configuration",
-        ))?;
-        let bit = 1u32 << bus;
+
+impl DmaClaim {
+    fn take(bus: usize) -> DmaResult<Self> {
+        let bit = 1u32
+            .checked_shl(bus as u32)
+            .ok_or(DmaError::Fault("invalid DMA bus"))?;
         if CLAIMED.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
             return Err(DmaError::Fault("DMA bus resources already owned"));
         }
         Ok(Self {
-            descriptors: unsafe {
-                addr_of_mut!(DESCRIPTORS)
-                    .cast::<DescriptorMemory>()
-                    .add(index)
-            },
-            ibi_data: unsafe {
-                addr_of_mut!(IBI_DATA)
-                    .cast::<IbiDataMemory>()
-                    .add(index)
-                    .cast()
-            },
-            payload: unsafe {
-                addr_of_mut!(PAYLOAD)
-                    .cast::<u8>()
-                    .add(dma_payload_offset(bus))
-            },
-            payload_capacity: BUSES[bus].dma_payload_bytes,
             bit,
             quiescent: Cell::new(true),
         })
     }
-    pub(super) fn arm(&self) {
-        self.quiescent.set(false);
-    }
-    pub(super) fn stopped(&self) {
-        self.quiescent.set(true);
-    }
 }
-impl Drop for DmaMemory {
+
+impl Drop for DmaClaim {
     fn drop(&mut self) {
         if self.quiescent.get() {
             CLAIMED.fetch_and(!self.bit, Ordering::AcqRel);
@@ -221,47 +146,117 @@ impl Drop for DmaMemory {
     }
 }
 
+pub(super) struct DmaMemory {
+    pub(super) descriptors: DmaBuffer,
+    pub(super) ibi_data: DmaBuffer,
+    pub(super) payload: DmaBuffer,
+    claim: DmaClaim,
+}
+
+impl DmaMemory {
+    pub(super) fn claim(bus: usize, mapper: &dyn DmaMapper) -> DmaResult<Self> {
+        let index = dma_index(bus).ok_or(DmaError::Fault(
+            "bus has no DMA resources in board configuration",
+        ))?;
+        let payload_len = BUSES
+            .get(bus)
+            .ok_or(DmaError::Fault("invalid DMA bus"))?
+            .dma_payload_bytes;
+        // Acquire before mapping, and release on every partial mapping failure.
+        let claim = DmaClaim::take(bus)?;
+        // SAFETY: dma_index selects this bus's static descriptor slot. This only
+        // forms a pointer; the mapper must validate readiness before any access.
+        let descriptors = unsafe {
+            addr_of_mut!(DESCRIPTORS)
+                .cast::<DescriptorMemory>()
+                .add(index)
+                .cast()
+        };
+        // SAFETY: the same checked index selects this bus's disjoint IBI storage.
+        let ibi_data = unsafe {
+            addr_of_mut!(IBI_DATA)
+                .cast::<IbiDataMemory>()
+                .add(index)
+                .cast()
+        };
+        // SAFETY: board configuration computes a bounded, disjoint payload
+        // segment for this claimed bus. No memory is accessed here.
+        let payload = unsafe {
+            addr_of_mut!(PAYLOAD)
+                .cast::<u8>()
+                .add(dma_payload_offset(bus))
+        };
+        Ok(Self {
+            descriptors: map_buffer(
+                mapper,
+                descriptors,
+                core::mem::size_of::<DescriptorMemory>(),
+            )?,
+            ibi_data: map_buffer(mapper, ibi_data, core::mem::size_of::<IbiDataMemory>())?,
+            payload: map_buffer(mapper, payload, payload_len)?,
+            claim,
+        })
+    }
+
+    pub(super) fn descriptor_ptr(&self) -> *mut DescriptorMemory {
+        self.descriptors.cpu_ptr().cast()
+    }
+
+    pub(super) fn arm(&self) {
+        self.claim.quiescent.set(false);
+    }
+
+    pub(super) fn stopped(&self) {
+        self.claim.quiescent.set(true);
+    }
+}
+
 #[cfg(test)]
-mod address_tests {
-    use super::mapped_address;
+mod ownership_tests {
+    use super::*;
 
-    #[test]
-    fn maps_only_complete_allocations_in_the_reserved_window() {
-        // Synthetic addresses; this test does not assert an AST1040 bus map.
-        assert_eq!(
-            mapped_address(0x1000, 64, 0x1000, 0x2000, 0x8000),
-            Ok(0x8000)
-        );
-        assert_eq!(
-            mapped_address(0x1ffc, 4, 0x1000, 0x2000, 0x8000),
-            Ok(0x8ffc)
-        );
-        assert!(mapped_address(0x0ffc, 4, 0x1000, 0x2000, 0x8000).is_err());
-        assert!(mapped_address(0x1ffc, 5, 0x1000, 0x2000, 0x8000).is_err());
-        assert!(mapped_address(0x2000, 0, 0x1000, 0x2000, 0x8000).is_err());
+    struct RejectMapping;
+
+    // SAFETY: always rejects without accessing memory or exposing a mapping.
+    unsafe impl DmaMapper for RejectMapping {
+        fn map(&self, _: *mut u8, _: usize) -> openprot_hal_dma::Result<DmaBuffer> {
+            Err("memory is not prepared")
+        }
     }
 
     #[test]
-    fn maps_cpu_hyperram_to_the_hci_dma_window() {
-        let cpu = ssmcu_dma_region::CPU_BASE;
-        let bus = ssmcu_dma_region::BUS_BASE;
-        let end = cpu + ssmcu_dma_region::SIZE;
-        assert_eq!(mapped_address(cpu, 64, cpu, end, bus), Ok(bus));
-        assert_eq!(
-            mapped_address(cpu + 0x400, 4, cpu, end, bus),
-            Ok(bus + 0x400)
-        );
-        assert!(mapped_address(0x21c6_0000, 4, cpu, end, bus).is_err());
-        assert!(mapped_address(bus as usize, 4, cpu, end, bus).is_err());
+    fn partial_mapping_failure_releases_the_unarmed_claim() {
+        const BUS: usize = 30; // disjoint from every configured HCI bus
+        let fail = || -> DmaResult<()> {
+            let _claim = DmaClaim::take(BUS)?;
+            map_buffer(&RejectMapping, 0x1000 as *mut u8, 64)?;
+            Ok(())
+        };
+        assert!(fail().is_err());
+        let retry = DmaClaim::take(BUS).unwrap();
+        assert!(DmaClaim::take(BUS).is_err());
+        drop(retry);
+        assert!(DmaClaim::take(BUS).is_ok());
     }
 
     #[test]
-    fn rejects_bad_windows_and_arithmetic_overflow() {
-        assert!(mapped_address(0x1000, 4, 0x1000, 0x1000, 0x8000).is_err());
-        assert!(mapped_address(0x1000, 4, 0x1000, 0x0800, 0x8000).is_err());
-        assert!(mapped_address(0x1001, 4, 0x1001, 0x2000, 0x8000).is_err());
-        assert!(mapped_address(0x1000, 4, 0x1000, 0x2000, 0x8001).is_err());
-        assert!(mapped_address(0x1000, 4, 0x1000, 0x2000, 0xffff_ffc0).is_err());
-        assert!(mapped_address(0x1000, usize::MAX, 0x1000, 0x2000, 0x8000).is_err());
+    fn failed_stop_keeps_claim_until_hardware_recovery() {
+        const BUS: usize = 29;
+        let claim = DmaClaim::take(BUS).unwrap();
+        claim.quiescent.set(false);
+        drop(claim);
+        assert!(DmaClaim::take(BUS).is_err());
+        // Test-only reset of the synthetic claim; no hardware ran.
+        CLAIMED.fetch_and(!(1 << BUS), Ordering::AcqRel);
+    }
+
+    #[test]
+    fn stopped_claim_can_be_reused() {
+        const BUS: usize = 28;
+        let claim = DmaClaim::take(BUS).unwrap();
+        claim.quiescent.set(false);
+        claim.quiescent.set(true);
+        drop(claim);
+        assert!(DmaClaim::take(BUS).is_ok());
     }
 }

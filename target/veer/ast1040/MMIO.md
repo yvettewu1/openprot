@@ -15,17 +15,20 @@ The repository [MMIO policy](../../../docs/src/design/mmio.md) applies.
   [HyperRAM driver](peripherals/hyperram.rs); no public API exposes MMIO pointers
   or register-crate types. Dropping the claim does not reset RAM or release it.
   The driver borrows caller-owned scratch RAM only during calibration/checking.
-- [dma_memory.rs](dma_memory.rs), private to the board register crate, owns
+- [dma_memory.rs](dma_memory.rs), the independent :dma_memory platform library, owns
   subsystem LSU/cache setup, the reserved pool and readiness publication.
   Its missing PAC block uses the typed SOC 0x10000000 reference layout.
   The board validates its linker reservation and establishes uncached mapping
   before lending a mutable MaybeUninit slice to the peripheral driver.
   That borrow ends before HCI can claim the pool. The board retains cleanup
-  responsibility on initialization errors; only confirmed HCI/DMA reset permits
-  restoring the LSU mapping.
+  responsibility on initialization errors. LoopbackBoard::stop requires an
+  unsafe call after all session/ring handles end and ISRs detach, since mapped
+  buffer views do not borrow the board. Confirmed HCI/DMA reset is also required
+  before restoring the LSU mapping; a failed reset retains it.
 - [`dma_region.rs`](dma_region.rs) defines the memory layout and readiness
-  gate without MMIO or kernel dependencies. Only the board publishes readiness
-  after successful setup; the DMA allocator rejects earlier access.
+  gate without MMIO or kernel dependencies. Only the platform memory library publishes readiness
+  after successful setup; the HCI mapper rejects earlier access. Its single-use
+  owner is shared by the loopback and CPU-only board wrappers.
 - HCI access lives in the VeeR
   [`i3c_hci/registers.rs`](peripherals/i3c_hci/registers.rs) boundary, compiled
   against the board PAC. PAC accessors supply peripheral addresses directly.
@@ -49,7 +52,9 @@ mapping and is reported; restoration also requires successful readback.
 Caching stays disabled. PIO changes none of these memory controls.
 DMA memory address validation is separate from PAC access. The board verifies
 the linker's HyperRAM reservation against dma_region.rs before probing memory;
-ring setup repeats the check and also validates config::DMA_BUS_BASE.
+the platform HCI mapper repeats that check for each complete driver allocation.
+HCI consumes generic DmaBuffer views and retains its own static storage claims;
+it has no dependency on HyperRAM, LSU/cache controls or platform address constants.
 UART access is serialized with
 interrupt-masked critical sections, and its loader-established baud is retained.
 No raw MMIO is permitted in the test body or console formatting layer.

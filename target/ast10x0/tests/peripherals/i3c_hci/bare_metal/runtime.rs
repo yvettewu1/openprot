@@ -1,7 +1,7 @@
 // Licensed under the Apache-2.0 license
 // SPDX-License-Identifier: Apache-2.0
 
-//! Standalone SRAM startup, IRQ vectors and plain-text UART12 logging.
+//! Standalone CM4 HyperRAM startup, IRQ vectors and plain-text UART12 logging.
 #![no_std]
 
 pub mod i3c_controller;

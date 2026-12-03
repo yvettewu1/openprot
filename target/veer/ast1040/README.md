@@ -15,7 +15,8 @@ Mixed-mode tests isolate each DMA port using the same shared runner:
 | [pio_dma](tests/i3c_hci/kernel/loopback/pio_dma/README.md) | PIO | DMA | PIO |
 
 Any image with a DMA port prepares the LSU mapping/cache bypass in
-[dma_memory.rs](dma_memory.rs) and calls the separate
+the standalone platform library
+[ssmcu_dma_memory](dma_memory.rs) (//target/veer/ast1040:dma_memory) and calls the separate
 [HyperRAM peripheral driver](peripherals/hyperram.rs) before allowing ring
 startup. All loopback images boot Pigweed `pw_kernel` without
 applications or OpenPRoT services. HCI completion is polled; the kernel timer
@@ -54,6 +55,84 @@ no hardcoded base-address comparisons or CPU-view translation in the driver.
 This port drives ASPEED HCI0/HCI1. The PAC's interrupt enum is not a validated
 SSMCU PIC routing map; this image continues to poll HCI.
 
+## AST1040 HyperRAM address views
+
+AST1040 has **16 MiB of internal HyperRAM**, shared by CPUs and peripheral DMA
+controllers. This is the memory described in the AST1040 datasheet section
+1.2.4, *Internal HyperRAM*. It is separate from the SSMCU's MCU SRAM at
+`0x21c00000`, where this VeeR test's kernel, data and stacks reside.
+[ASPEED's AST1040 QEMU model](https://github.com/qemu/qemu/blob/master/hw/arm/aspeed_ast1040.c)
+also identifies the 16 MiB region at CM4 address zero as HyperRAM, even though
+the model uses the legacy identifier `SRAM1`.
+
+The same HyperRAM byte has different addresses depending on the accessing
+master. The MCU LSU column below assumes C-window selector zero:
+
+| Reservation | Offset within HyperRAM | CM4 CPU address | SSMCU CPU address (MCU LSU) | HCI DMA address |
+| --- | --- | --- | --- | --- |
+| CM4 I3C test pool, 128 KiB | `0x000a0000` (640 KiB) | `0x000a0000` | `0xc00a0000` | `0x000a0000` |
+| SSMCU I3C test pool, 128 KiB | `0x00100000` (1 MiB) | `0x00100000` | `0xc0100000` | `0x00100000` |
+
+These rows are different reservations in one physical memory, not different
+memory types. The 128 KiB pool sizes are firmware choices, not the capacity of
+HyperRAM. With ECC enabled, the usable data region is 14 MiB; both reservations
+are below that limit. The alias columns describe the same locations; they do
+not authorize simultaneous ownership by both test images.
+
+For example, the CM4 driver's response pointer `0x000a0400` is programmed
+unchanged into HCI. In the SSMCU pool, response pointer `0xc0100400` is
+mapped to HCI address `0x00100400` by the platform DMA memory library:
+`BUS_BASE + (CPU_pointer - CPU_BASE)`. HCI receives a bus address, while
+software reads the buffer through its CPU pointer.
+
+The supplied ASPEED *2755/1040 Caliptra Subsystem Bus AXI Overview* documents
+the SSMCU LSU mapping. `0x10000148[7:0] = 0` selects the C-window used here.
+Its SoC MBUS destination is described as `0xf0000000`, but HCI's tested DMA
+interface uses HyperRAM byte offsets: **do not program `0xf0100000` or
+`0xc0100000` as the HCI DMA base for this pool**. The separate
+`0x10000094` selector belongs to IFU/SB/Caliptra-core DMA, not MCU LSU
+loads/stores.
+
+The [CM4 shared linker](../../ast10x0/tests/peripherals/i3c_hci/bare_metal/runtime.ld)
+and [CM4 DMA mapping](../../ast10x0/peripherals/i3c_hci/dma_memory.rs)
+retain the lower reservation. The SSMCU [memory contract](dma_region.rs),
+[linker](runtime.ld.jinja) and [platform DMA memory library](dma_memory.rs)
+own the upper reservation and its mapping. HCI transfer code receives generic
+mapped buffers on SSMCU and does not need to know the HyperRAM aliases.
+
+Names such as `SRAM`, `RAM_NC` and `.dma_nc` in the existing CM4 linker and
+diagnostics are historical labels. They do not establish the physical memory
+type or configure caching. This AST1040 mapping does not redefine the SRAM
+layout of other AST10x0 parts.
+
+### HyperRAM initialization versus CPU access setup
+
+HyperRAM controller/PHY initialization is shared hardware setup, not an
+SSMCU-only requirement. Our CM4 I3C test images assume HyperRAM is already
+usable when the loader places the image there. Their startup does **not** call
+the HyperRAM peripheral driver's cold-initialization routine. In the tested
+streaming-boot/PLDM flow, this is a prerequisite supplied by the earlier boot
+environment. The CM4 tests should not reset or recalibrate the memory from
+which their code and stacks are running.
+
+The [CM4 LV board setup](../../ast10x0/tests/peripherals/i3c_hci/bare_metal/i3c_setup.rs)
+disables the CM4 cache controls at SCU910/SCU918; the
+[kernel pre-init hook](../../ast10x0/tests/peripherals/i3c_hci/kernel/loopback/irq/entry.rs)
+does so before kernel data initialization. The DMA driver also initializes
+its NOLOAD descriptor and IBI storage before enabling the rings. Cache
+setup and clearing buffers are distinct from initializing the HyperRAM
+controller.
+
+The SSMCU test executes in separate MCU SRAM. Before giving DMA buffers to
+HCI, its platform library configures the LSU C-window, verifies subsystem
+cache bypass at `0x10000140/144`, then calls
+[`HyperRam::initialize()`](peripherals/hyperram.rs). That method reuses an
+already initialized controller, preserving its AES/ECC/PHY settings; otherwise
+it performs cold initialization and PHY calibration. In either case it checks
+and clears only the supplied reserved pool. Other memory clients must be
+quiescent while this preparation runs. SSMCU mapping/cache setup does not
+replace shared HyperRAM initialization, and does not use CM4 SCU918.
+
 ## Memory and startup
 
 The board/startup reference is [OpenPRoT PR #730](https://github.com/OpenPRoT/openprot/pull/730),
@@ -72,7 +151,7 @@ HCI PIC routing is still unspecified.
 | Kernel code, data, BSS and stacks | `0x21c00000..0x21c40000` (256 KiB) |
 | Unused SRAM | `0x21c40000..0x21c80000` (256 KiB) |
 | Reserved DMA/IBI pool, VeeR LSU view | `0xc0100000..0xc0120000` (128 KiB, NOLOAD) |
-| Same pool, HCI DMA offset test | `0x00100000..0x00120000` |
+| Same HyperRAM pool, HCI DMA view | `0x00100000..0x00120000` |
 | PIC redirect table in DCCM | `0x50000000..0x50000400` |
 | ROM handoff, untouched | `0x50003c00..0x50004000` |
 | VeeR PIC | `0x60000000` |
@@ -102,9 +181,9 @@ kernel binary to integrate with that SSMCU loading flow. The tested PR is the
 board reference. The PIO image and CPU-only HyperRAM memory test have passed
 on hardware.
 The DMA-controller/PIO-target loopback has also passed discovery, ENEC and all
-six write/IBI/read rounds with the offset DMA address below. DMA-target validation
-remains in progress; its ENTDAA notification is visible but ENEC receive handling
-still requires a hardware retest.
+six write/IBI/read rounds with the offset DMA address below. Target DMA was also
+reported working after the RX publication fix. The platform-memory refactor
+still needs a hardware retest.
 
 The console inherits the loader's UART clock, baud, FIFO and pin routing. Like
 the reference, it only reads LSR and writes THR; it does not rewrite LCR, IER or
@@ -120,7 +199,7 @@ The test uses the designated controller/target in the VeeR HCI
 configured identities and PHY timing. Each test selects PIO or DMA and
 `CompletionMode::Polling`. The default transport remains PIO; both enabled
 ports reserve 4096 payload bytes plus independent descriptor/IBI pools.
-`config::DMA_BUS_BASE` is `0x00100000` for the HCI DMA offset experiment;
+`ssmcu_dma_region::BUS_BASE` is `0x00100000` for HCI DMA;
 CPU pointers remain at `0xc0100000` with LSU C-window selector zero. HCI
 controller access at this offset has passed the DMA/PIO loopback. Allocation stays
 blocked until board preparation verifies the LSU mapping, bypasses caching,
@@ -158,9 +237,50 @@ paths do not unwind; restart the board after such a failure.
 
 HCI IRQ completion remains future work until its actual PIC routing is known.
 DMA has a separate NOLOAD reservation, bounds-checked bus address mapping and
-polling tests. CPU HyperRAM checks pass, but hardware DMA validation is
-still required. See [MMIO boundaries](MMIO.md) and the DMA test
+polling tests. Re-run the hardware tests after memory/driver changes. See [MMIO boundaries](MMIO.md) and the DMA test
 for setup, ownership requirements and expected logs.
+
+## DMA memory interface
+
+The platform memory library owns HyperRAM preparation, LSU/cache policy,
+readiness and CPU-to-device mapping. The HCI library depends only on
+[openprot_hal_dma](../../../hal/dma/README.md), not on the platform memory
+constants or the HyperRAM driver.
+
+The driver retains its static descriptor/IBI/payload arrays in .dma_nc and their
+exclusive per-port claims. A platform mapper returns generic DmaBuffer views
+with CPU pointers, device addresses and bounds; it does not take ownership of
+those arrays. Mapping failure releases an unarmed claim. An active DMA claim
+is released only after successful stop; failed stops retain it.
+
+The shared runner supplies the mapper explicitly:
+
+~~~rust
+let memory = board.hci_dma_memory();
+let ring = Ring::init(&core, &memory)?;
+~~~
+
+For configured sessions, use Controller::from_configured_core_with_memory or
+I3cHciTarget::from_configured_core_with_memory with Some(&memory).
+The original constructors remain available for PIO. DMA without a mapper is
+rejected before ring startup. Static placement, hardware strides, payload
+budgets, polling/IRQ completion, IBI handling and response bypass are unchanged.
+
+Mapped views remain valid after the temporary mapper handle drops. Platform
+initialization is single-use, including after partial failure or finish; a repeat
+attempt leaves readiness and the current mapping untouched. Drop never restores
+the mapping. All sessions and ring handles must end before restoring it, even
+when a ring has already stopped.
+
+LoopbackBoard::stop is unsafe because mapped buffers do not borrow the board.
+Its caller must end all software users and detach any ISR first. The shared runner
+does this by returning from run_ports before calling stop on every outcome,
+including preparation errors. Stop then confirms HCI/shared-DMA reset before
+calling the platform's unsafe finish; failed reset retains the mapping.
+The CPU-only HyperRamBoard::stop remains safe because its exclusive callback has
+ended and it never exposes DMA mappings. The platform finish contract also covers
+future memory clients; HCI reset alone would not stop another DMA peripheral.
+Other DMA initiators require their own verified platform address view.
 
 ## Standalone HyperRAM test
 

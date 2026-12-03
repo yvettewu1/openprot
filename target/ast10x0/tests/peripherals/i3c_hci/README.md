@@ -120,7 +120,7 @@ the transports above before initialization, never while a bus is running.
 Both default ports reserve 48 KiB of DMA payload memory. Reservations are
 independent of the selected transport: PIO can use a port with reserved DMA
 memory, and its reservation remains available to a DMA test image. A zero budget
-disables DMA on that port. Budgets must be DWORD-aligned and fit the reserved SRAM
+disables DMA on that port. Budgets must be DWORD-aligned and fit the reserved DMA memory
 along with descriptors and IBI storage. Target BCR must advertise IBI with payload
 for the loopback checks; discovery uses the board-configured target PID.
 
@@ -150,9 +150,16 @@ unchanged, and the V2 test still reports SKIP on V1-only hardware.
 
 All bare-metal loopback and MCTP tests use the shared [`bare_metal/runtime.ld`](bare_metal/runtime.ld) through
 the default in `bare_metal_image()`. It reserves `.dma_nc` at
-`0x000a0000..0x000c0000`. Retained DMA storage stays out of ordinary SRAM/stack
+`0x000a0000..0x000c0000`. Retained DMA storage stays out of the application data/stack
 space even when the selected transport is PIO. Change the shared script when
 updating the test memory layout; per-test copies are not needed.
+
+On AST1040, this pool and the CM4 test image are in **internal HyperRAM**.
+The pool uses identical CPU/HCI addresses; it is not the SSMCU MCU SRAM.
+See the [address views and initialization responsibilities](../../../../veer/ast1040/README.md#ast1040-hyperram-address-views)
+for the CM4 pool, SSMCU LSU alias and HCI DMA offsets. The loader must leave
+HyperRAM usable before loading the CM4 image; these tests inherit that
+controller setup and configure cache policy separately.
 
 ## Shared loopback lifecycle
 
