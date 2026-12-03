@@ -4,17 +4,94 @@
 
 //! Board boundary for SCU/UART through the PAC and the MCI watchdog through
 //! the existing VeeR watchdog driver.
-//! The image exclusively owns HCI0/HCI1 and their LV pins. Other HCI clocks,
-//! the shared DMA reset and cache settings are deliberately not modified.
+//! The loopback image exclusively owns HCI0/HCI1 and their LV pins. Other HCI clocks
+//! are not modified. DMA preparation additionally owns the shared I3C DMA
+//! reset, HyperRAM and subsystem LSU/cache setup. Other DMA/memory users must
+//! be inactive; PIO does not change memory setup.
 
 use core::{cell::Cell, marker::PhantomData};
 use critical_section::Mutex;
 
+mod dma_memory;
+pub use dma_memory::HyperRamReport;
+
 const HCI01_RESET_CLOCK_MASK: u32 = 0x0003_0000;
+const I3C_DMA_RESET_MASK: u32 = 1 << 31;
 const UART_POLLS: u32 = 1_000_000;
+const RESET_POLLS: u32 = 100_000;
 static CLAIMED: Mutex<Cell<bool>> = Mutex::new(Cell::new(false));
 
+/// Standalone CPU-only HyperRAM test. Shares the board claim with LoopbackBoard,
+/// so the memory callback cannot overlap an HCI session in this image.
+pub struct HyperRamBoard {
+    attempted: bool,
+    memory: dma_memory::DmaMemory,
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+impl HyperRamBoard {
+    pub fn take() -> Option<Self> {
+        critical_section::with(|cs| {
+            if CLAIMED.borrow(cs).replace(true) {
+                None
+            } else {
+                Some(Self {
+                    attempted: false,
+                    memory: dma_memory::DmaMemory::new(),
+                    _not_send_sync: PhantomData,
+                })
+            }
+        })
+    }
+
+    /// Prepare only HyperRAM and its LSU/cache mapping. HCI pins, clocks, resets
+    /// and rings are not touched, and DMA readiness is never published.
+    ///
+    /// # Safety
+    /// This SRAM image must exclusively own HyperRAM and LSU/cache setup. All
+    /// external RAM/DMA clients, including CM4, must be inactive with no dirty
+    /// inherited cache data. Call stop on every returned result, including errors.
+    pub unsafe fn prepare(&mut self) -> Result<HyperRamReport, &'static str> {
+        if self.attempted {
+            return Err("HyperRAM board preparation is single-use");
+        }
+        self.attempted = true;
+        // SAFETY: this standalone board claim owns the ROM-started MCI watchdog.
+        // The kernel timer uses separate registers; no watchdog service is active.
+        unsafe { veer_wdt::Wdt::new(kernel_config::MCI_BASE) }.stop();
+        self.memory.prepare_cpu()
+    }
+
+    /// Borrow the checked CPU window for one synchronous test callback.
+    /// Rejected before successful preparation and after cleanup.
+    pub fn with_memory<R>(
+        &mut self,
+        test: impl FnOnce(&mut [core::mem::MaybeUninit<u32>]) -> R,
+    ) -> Result<R, &'static str> {
+        self.memory.with_cpu_memory(test)
+    }
+
+    /// Restore the original LSU C selector; keep cache bypass and the board claim.
+    /// No HCI/DMA engine was enabled by this session.
+    pub fn stop(&mut self) -> Result<(), &'static str> {
+        self.memory.finish()
+    }
+}
+
+/// Read-only SCU evidence for DMA bring-up. Offsets are relative to the PAC's
+/// SCU base; interpreting/formatting the values belongs to the test.
+#[derive(Debug, Clone, Copy)]
+pub struct DmaSetupSnapshot {
+    pub reset_200: u32,
+    pub dma_reset_220: u32,
+    pub clock_stop_240: u32,
+    pub clock_select_280: u32,
+    pub clock_select_284: u32,
+}
+
 pub struct LoopbackBoard {
+    dma_prepared: bool,
+    memory: dma_memory::DmaMemory,
     _not_send_sync: PhantomData<*const ()>,
 }
 
@@ -27,6 +104,8 @@ impl LoopbackBoard {
                 None
             } else {
                 Some(Self {
+                    dma_prepared: false,
+                    memory: dma_memory::DmaMemory::new(),
                     _not_send_sync: PhantomData,
                 })
             }
@@ -34,6 +113,29 @@ impl LoopbackBoard {
     }
 
     pub fn prepare(&mut self) {
+        self.prepare_internal(false);
+    }
+
+    /// Prepare HCI0/HCI1 and reset the shared I3C DMA engine.
+    ///
+    /// # Safety
+    /// The standalone image must exclusively own the shared DMA engine until
+    /// stop() returns. No CM4 service or other HCI instance may use DMA.
+    /// HyperRAM and the LSU/cache setup must have no other users or dirty live
+    /// data. The image executes entirely in MCU SRAM. Cold RAM is initialized
+    /// for the standalone test; warm AES/ECC/protection settings are preserved.
+    /// Call stop() on both success and error; a cleanup failure retains ownership.
+    pub unsafe fn prepare_dma(&mut self) -> Result<HyperRamReport, &'static str> {
+        if self.dma_prepared {
+            return Err("DMA board preparation is single-use");
+        }
+        self.prepare_internal(true);
+        // The caller must stop the board even if memory setup fails partway.
+        // Keep ownership until stop() confirms reset and restores the LSU window.
+        self.memory.prepare()
+    }
+
+    fn prepare_internal(&mut self, dma: bool) {
         // Match PR #730's standalone kernel test: the ROM starts the MCU
         // watchdog, but this test has no watchdog service to feed it.
         // SAFETY: MCI_BASE is the mapped SSMCU-local MCI block. This single-use
@@ -63,15 +165,46 @@ impl LoopbackBoard {
         scu.scu204()
             .write(|w| unsafe { w.bits(HCI01_RESET_CLOCK_MASK) });
         settle(1_000_000);
+        if dma {
+            // Track ownership before touching the engine so stop() also resets
+            // it after an incomplete initialization or a failed ring shutdown.
+            self.dma_prepared = true;
+            // SAFETY: the caller owns the shared engine. W1S/W1C affect only
+            // I3C DMA reset, preserving unrelated SCU220 reset bits.
+            scu.scu220()
+                .write(|w| unsafe { w.bits(I3C_DMA_RESET_MASK) });
+            settle(100_000);
+            // SAFETY: release only the shared I3C DMA reset.
+            scu.scu224()
+                .write(|w| unsafe { w.bits(I3C_DMA_RESET_MASK) });
+            settle(100_000);
+        }
         // SAFETY: W1C clock-stop bits for HCI0/1.
         scu.scu244()
             .write(|w| unsafe { w.bits(HCI01_RESET_CLOCK_MASK) });
         settle(100_000);
     }
 
+    /// Capture reset/clock state without changing any peripheral or DMA state.
+    pub fn dma_setup_snapshot(&self) -> DmaSetupSnapshot {
+        // SAFETY: the board token owns SCU setup and retains its claim until
+        // shutdown. These PAC reads do not clear status or expose registers.
+        let scu = unsafe { &*device::Scu::ptr() };
+        DmaSetupSnapshot {
+            reset_200: scu.scu200().read().bits(),
+            dma_reset_220: scu.scu220().read().bits(),
+            clock_stop_240: scu.scu240().read().bits(),
+            clock_select_280: scu.scu280().read().bits(),
+            clock_select_284: scu.scu284().read().bits(),
+        }
+    }
+
     /// Final stop on success and every error path, after session borrows end.
     /// Keep the claim: a second setup must not silently race another owner.
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self) -> Result<(), &'static str> {
+        if self.dma_prepared {
+            ssmcu_dma_region::revoke();
+        }
         // SAFETY: the board's PAC supplies the SCU register block and this token
         // retains exclusive ownership. Assert reset before gating the two ports.
         let scu = unsafe { &*device::Scu::ptr() };
@@ -79,9 +212,37 @@ impl LoopbackBoard {
         scu.scu200()
             .write(|w| unsafe { w.bits(HCI01_RESET_CLOCK_MASK) });
         settle(100_000);
-        // SAFETY: stop only the owned HCI0/1 clocks.
+        let stopped = if self.dma_prepared {
+            // SAFETY: ownership from prepare_dma() still applies. Keep DMA in
+            // reset on exit, even when a session could not prove engine idle.
+            scu.scu220()
+                .write(|w| unsafe { w.bits(I3C_DMA_RESET_MASK) });
+            settle(100_000);
+            let mut reset = false;
+            for _ in 0..RESET_POLLS {
+                if scu.scu200().read().bits() & HCI01_RESET_CLOCK_MASK == HCI01_RESET_CLOCK_MASK
+                    && scu.scu220().read().bits() & I3C_DMA_RESET_MASK == I3C_DMA_RESET_MASK
+                {
+                    reset = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if reset {
+                // Restore only after reset readback confirms all DMA users stopped.
+                self.memory.finish()
+            } else {
+                // Retain the mapping, cache bypass and board claim. Hardware may
+                // still own memory; the caller must not report a successful stop.
+                Err("HCI/DMA reset not confirmed; HyperRAM mapping retained")
+            }
+        } else {
+            Ok(())
+        };
+        // SAFETY: stop only the owned HCI0/1 clocks, including after cleanup error.
         scu.scu240()
             .write(|w| unsafe { w.bits(HCI01_RESET_CLOCK_MASK) });
+        stopped
     }
 }
 

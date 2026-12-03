@@ -1,0 +1,15 @@
+// Licensed under the Apache-2.0 license
+// SPDX-License-Identifier: Apache-2.0
+{
+  arch: { type: "riscv" },
+  kernel: {
+    // Same authenticated SRAM runtime layout as the working SSMCU kernel tests.
+    flash_start_address: 0x21c00000,
+    flash_size_bytes: 262144,
+    // Userspace is disabled. HyperRAM uses the shared NOLOAD reservation.
+    ram_start_address: 0x21c40000,
+    ram_size_bytes: 262144,
+    // CPU-only memory test. No HCI interrupt routing or DMA is enabled.
+    interrupt_table: { table: {} },
+  },
+}

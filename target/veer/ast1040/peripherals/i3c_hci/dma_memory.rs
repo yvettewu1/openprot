@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! DMA storage, hardware-stride validation and exclusive per-bus allocation.
 use super::super::config::{
-    BUSES, DMA_INSTANCE_COUNT, DMA_TOTAL_PAYLOAD_BYTES, dma_index, dma_payload_offset,
+    BUSES, DMA_BUS_BASE, DMA_INSTANCE_COUNT, DMA_TOTAL_PAYLOAD_BYTES, dma_index, dma_payload_offset,
 };
 use super::super::cpu::AtomicU32;
 use super::DmaError;
@@ -74,7 +74,7 @@ const _: () = assert!(
     DMA_INSTANCE_COUNT
         * (core::mem::size_of::<DescriptorMemory>() + core::mem::size_of::<IbiDataMemory>())
         + core::mem::size_of::<PayloadMemory<DMA_TOTAL_PAYLOAD_BYTES>>()
-        <= 128 * 1024
+        <= ssmcu_dma_region::SIZE
 );
 
 #[unsafe(link_section = ".dma_nc")]
@@ -107,13 +107,61 @@ pub(super) fn validate_descriptor_stride(
     Ok(())
 }
 
-pub(super) fn dma_address(_ptr: *const u8, _len: usize) -> DmaResult<u32> {
-    // PAC addresses describe registers, not HCI DMA access to CPU memory.
-    // Keep DMA unavailable until this board supplies a verified memory mapping.
-    Err(DmaError::Fault("SSMCU HCI DMA memory is not configured"))
+pub(super) fn dma_address(ptr: *const u8, len: usize) -> DmaResult<u32> {
+    if !ssmcu_dma_region::is_ready() {
+        return Err(DmaError::Fault("HyperRAM DMA memory is not prepared"));
+    }
+    let bus_base = DMA_BUS_BASE.ok_or(DmaError::Fault(
+        "SSMCU HCI DMA bus address is not configured",
+    ))?;
+    if !ssmcu_dma_region::validate_layout() || bus_base != ssmcu_dma_region::BUS_BASE {
+        return Err(DmaError::Fault("HyperRAM linker/configuration mismatch"));
+    }
+    let region_start = ssmcu_dma_region::CPU_BASE;
+    let region_end = region_start
+        .checked_add(ssmcu_dma_region::SIZE)
+        .ok_or(DmaError::Fault("HyperRAM reservation overflows"))?;
+    mapped_address(ptr as usize, len, region_start, region_end, bus_base)
 }
 
-// A failed shutdown keeps the reservation: hardware may still access SRAM.
+fn mapped_address(
+    start: usize,
+    len: usize,
+    region_start: usize,
+    region_end: usize,
+    bus_base: u32,
+) -> DmaResult<u32> {
+    let size = region_end
+        .checked_sub(region_start)
+        .filter(|size| *size != 0)
+        .ok_or(DmaError::Fault("invalid DMA linker reservation"))?;
+    if region_start % 64 != 0 || bus_base % 64 != 0 {
+        return Err(DmaError::Fault("DMA memory window must be 64-byte aligned"));
+    }
+    // Validate the full window, including its final byte, not only this buffer.
+    let last = u32::try_from(size.saturating_sub(1))
+        .map_err(|_| DmaError::Fault("DMA memory window exceeds 32-bit addressing"))?;
+    bus_base
+        .checked_add(last)
+        .ok_or(DmaError::Fault("DMA bus window overflows"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(DmaError::Fault("DMA buffer range overflows"))?;
+    if start < region_start || start >= region_end || end > region_end {
+        return Err(DmaError::Fault(
+            "DMA allocation is outside reserved HyperRAM",
+        ));
+    }
+    let offset = start
+        .checked_sub(region_start)
+        .and_then(|offset| u32::try_from(offset).ok())
+        .ok_or(DmaError::Fault("DMA buffer offset overflows"))?;
+    bus_base
+        .checked_add(offset)
+        .ok_or(DmaError::Fault("DMA address overflow"))
+}
+
+// A failed shutdown keeps the reservation: hardware may still access HyperRAM.
 static CLAIMED: AtomicU32 = AtomicU32::new(0);
 pub(super) struct DmaMemory {
     pub(super) descriptors: *mut DescriptorMemory,
@@ -125,6 +173,10 @@ pub(super) struct DmaMemory {
 }
 impl DmaMemory {
     pub(super) fn claim(bus: usize) -> DmaResult<Self> {
+        // Reject before pointer construction or any ring/HyperRAM access.
+        if !ssmcu_dma_region::is_ready() {
+            return Err(DmaError::Fault("HyperRAM DMA memory is not prepared"));
+        }
         let index = dma_index(bus).ok_or(DmaError::Fault(
             "bus has no DMA resources in board configuration",
         ))?;
@@ -166,5 +218,50 @@ impl Drop for DmaMemory {
         if self.quiescent.get() {
             CLAIMED.fetch_and(!self.bit, Ordering::AcqRel);
         }
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::mapped_address;
+
+    #[test]
+    fn maps_only_complete_allocations_in_the_reserved_window() {
+        // Synthetic addresses; this test does not assert an AST1040 bus map.
+        assert_eq!(
+            mapped_address(0x1000, 64, 0x1000, 0x2000, 0x8000),
+            Ok(0x8000)
+        );
+        assert_eq!(
+            mapped_address(0x1ffc, 4, 0x1000, 0x2000, 0x8000),
+            Ok(0x8ffc)
+        );
+        assert!(mapped_address(0x0ffc, 4, 0x1000, 0x2000, 0x8000).is_err());
+        assert!(mapped_address(0x1ffc, 5, 0x1000, 0x2000, 0x8000).is_err());
+        assert!(mapped_address(0x2000, 0, 0x1000, 0x2000, 0x8000).is_err());
+    }
+
+    #[test]
+    fn maps_cpu_hyperram_to_the_hci_dma_window() {
+        let cpu = ssmcu_dma_region::CPU_BASE;
+        let bus = ssmcu_dma_region::BUS_BASE;
+        let end = cpu + ssmcu_dma_region::SIZE;
+        assert_eq!(mapped_address(cpu, 64, cpu, end, bus), Ok(bus));
+        assert_eq!(
+            mapped_address(cpu + 0x400, 4, cpu, end, bus),
+            Ok(bus + 0x400)
+        );
+        assert!(mapped_address(0x21c6_0000, 4, cpu, end, bus).is_err());
+        assert!(mapped_address(bus as usize, 4, cpu, end, bus).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_windows_and_arithmetic_overflow() {
+        assert!(mapped_address(0x1000, 4, 0x1000, 0x1000, 0x8000).is_err());
+        assert!(mapped_address(0x1000, 4, 0x1000, 0x0800, 0x8000).is_err());
+        assert!(mapped_address(0x1001, 4, 0x1001, 0x2000, 0x8000).is_err());
+        assert!(mapped_address(0x1000, 4, 0x1000, 0x2000, 0x8001).is_err());
+        assert!(mapped_address(0x1000, 4, 0x1000, 0x2000, 0xffff_ffc0).is_err());
+        assert!(mapped_address(0x1000, usize::MAX, 0x1000, 0x2000, 0x8000).is_err());
     }
 }

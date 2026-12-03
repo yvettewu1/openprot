@@ -30,6 +30,8 @@ const IBI_CHUNK_POOL_SIZE: usize = 128;
 
 const INTR_IBI_READY: u32 = 1 << 12;
 const INTR_IBI_RING_FULL: u32 = 1 << 6;
+// Invalid target response status, used only while hardware owns an unwritten slot.
+const TARGET_RX_UNWRITTEN: u32 = 0xffff_ffff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RhsInfo {
@@ -171,6 +173,7 @@ pub struct Ring {
     response_stride: usize,
     ibi_stride: usize,
     trace: Option<fn(core::fmt::Arguments<'_>)>,
+    failure_trace: Option<fn(core::fmt::Arguments<'_>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -204,6 +207,15 @@ impl Ring {
         self.trace = Some(trace);
         self
     }
+    /// Emit a command snapshot only when an in-flight controller operation
+    /// fails or is cancelled. The callback runs in the operation owner's context.
+    /// It must not reenter this driver or block waiting for the same HCI port.
+    #[must_use]
+    pub fn with_failure_trace(mut self, trace: fn(core::fmt::Arguments<'_>)) -> Self {
+        self.failure_trace = Some(trace);
+        self
+    }
+
     pub(super) fn diagnostic_context(
         &self,
     ) -> Option<(&I3cHciRegisters, u32, fn(core::fmt::Arguments<'_>))> {
@@ -280,6 +292,7 @@ impl Ring {
                 ibi_chunk_ptr: 0,
             },
             trace,
+            failure_trace: None,
             completion: super::completion::CompletionMode::Polling,
             poll_budget: core
                 .board_config()
@@ -310,17 +323,17 @@ impl Ring {
             IBI_STATUS_STORAGE_BYTES,
         )?;
         // Validate every complete allocation before clearing memory or publishing
-        // bases; an enlarged user pool must remain inside DMA-addressable SRAM.
+        // bases; an enlarged user pool must remain inside DMA-addressable DMA memory.
         dma_address(
             ring.memory.descriptors.cast(),
             core::mem::size_of::<DescriptorMemory>(),
         )?;
         dma_address(ring.memory.ibi_data, core::mem::size_of::<IbiDataMemory>())?;
         dma_address(ring.memory.payload, ring.memory.payload_capacity)?;
-        // NOLOAD SRAM is not zeroed by the shared startup. Explicitly initialize
+        // NOLOAD DMA memory is not zeroed by the shared startup. Explicitly initialize
         // it before the DMA engine owns any descriptor or buffer.
         // SAFETY: the complete memory claim was validated above; the ring is
-        // stopped and no other owner can access these SRAM allocations.
+        // stopped and no other owner can access these DMA memory allocations.
         unsafe {
             core::ptr::write_bytes(ring.memory.descriptors, 0, 1);
             core::ptr::write_bytes(
@@ -329,8 +342,18 @@ impl Ring {
                 IBI_CHUNK_SIZE * IBI_CHUNK_POOL_SIZE,
             );
         }
+        if mode == DmaMode::Target {
+            // A zero word is not a completion marker: it can also be an actual
+            // target-transmit notification. Seed each status slot explicitly so
+            // a posted enqueue pointer cannot publish untouched memory.
+            for index in 0..IBI_STATUS_RING_ENTRIES {
+                // SAFETY: the ring is stopped; the validated stride and index
+                // locate an aligned word in this ring's exclusive allocation.
+                unsafe { write_volatile(ring.ibi_status_ptr(index), TARGET_RX_UNWRITTEN) };
+            }
+        }
         // Poison all response storage, including padding, so a misplaced DMA
-        // write is distinguishable from untouched SRAM in the failure dump.
+        // write is distinguishable from untouched DMA memory in the failure dump.
         // SAFETY: the live claim owns aligned DescriptorMemory; this forms a
         // pointer to its response storage without reading hardware-owned words.
         let responses = unsafe { addr_of_mut!((*ring.memory.descriptors).responses).cast::<u32>() };
@@ -472,9 +495,9 @@ impl Ring {
             aligned,
             self.memory.payload_capacity,
         )
-        .ok_or(DmaError::Fault("DMA payload SRAM exhausted"))?;
+        .ok_or(DmaError::Fault("DMA payload DMA memory exhausted"))?;
         // SAFETY: payload_offset validated this allocation within our claimed
-        // SRAM pool; hardware cannot own a second allocation in this slot.
+        // DMA memory pool; hardware cannot own a second allocation in this slot.
         let pointer = unsafe { self.memory.payload.add(offset) };
         if len != 0 {
             dma_address(pointer, len)?;
@@ -844,7 +867,7 @@ impl Ring {
         ]
     }
 
-    /// Allocate the requested payload length in reserved SRAM. Keep allocation
+    /// Allocate the requested payload length in reserved DMA memory. Keep allocation
     /// ownership after submission errors; hardware may still reference it.
     /// Reinitialization after stopping the ring reclaims quarantined buffers.
     pub(super) fn transfer_buffered(
@@ -964,19 +987,23 @@ impl Ring {
                     return Ok(Progress::Pending);
                 };
                 self.acknowledge_command_event(status);
-                *phase = CommandPhase::DmaIdle;
+                *phase = CommandPhase::DmaIdle {
+                    event_status: status,
+                };
                 Ok(Progress::Advanced)
             }
-            CommandPhase::DmaIdle => {
+            CommandPhase::DmaIdle { event_status } => {
                 if self.regs.aspeed_wdma_debug_low() & 2 != 0
                     || self.regs.aspeed_rdma_debug_low() & 2 != 0
                 {
                     return Ok(Progress::Pending);
                 }
-                *phase = CommandPhase::Response;
+                *phase = CommandPhase::Response {
+                    event_status: *event_status,
+                };
                 Ok(Progress::Advanced)
             }
-            CommandPhase::Response => {
+            CommandPhase::Response { .. } => {
                 let Some(raw) = self.try_response_visible(&pending) else {
                     return Ok(Progress::Pending);
                 };
@@ -1025,7 +1052,7 @@ impl Ring {
         // Write the complete descriptor.
         self.write_command(slot, words);
 
-        // Read back the actual descriptor from SRAM.
+        // Read back the actual descriptor from DMA memory.
         if let Some(trace) = self.trace {
             for i in 0..command.words().len() + 3 {
                 let value = unsafe { read_volatile(descriptor.add(i)) };
@@ -1075,7 +1102,7 @@ impl Ring {
     }
 
     fn try_response_visible(&self, pending: &PendingCommand) -> Option<u32> {
-        // Dequeue advancement does not guarantee SRAM writeback is visible.
+        // Dequeue advancement does not guarantee DMA memory writeback is visible.
         super::cpu::io_barrier();
         let raw = unsafe { read_volatile(self.response_ptr(pending.slot)) };
         (raw != u32::MAX).then_some(raw)
@@ -1096,7 +1123,7 @@ impl Ring {
             ));
         }
 
-        // Retain the existing ASPEED DMA-idle check before reading SRAM.
+        // Retain the existing ASPEED DMA-idle check before reading DMA memory.
         // Use the saved status: error bits have already been acknowledged.
         if intr & TRANSFER_ERROR != 0 {
             if let Some(trace) = self.trace {
@@ -1391,24 +1418,23 @@ impl Ring {
             return Err(DmaError::Fault("target DMA RX error"));
         }
 
-        // OP2[23:16] is the hardware status enqueue pointer.
-        let enq = ((self.regs.dma_ring_operation2() >> 16) & 0xff) as usize;
-
-        if enq >= IBI_STATUS_RING_ENTRIES {
-            return Err(DmaError::Fault("invalid target RX status enqueue pointer"));
-        }
-
-        if enq == self.ibi.ibi_deq {
-            return Ok(None);
-        }
-
-        super::cpu::io_barrier();
-
-        // Process one target response descriptor per call.
         let idx = self.ibi.ibi_deq;
+        let Some(raw) = poll_target_rx_word(
+            idx,
+            intr,
+            |mask| self.ack_events(mask),
+            || ((self.regs.dma_ring_operation2() >> 16) & 0xff) as usize,
+            || self.regs.aspeed_wdma_debug_low() & 2 != 0,
+            |index| {
+                // SAFETY: poll_target_rx_word validates index against the ring
+                // size before calling this closure. The hardware stride and
+                // backing allocation were validated during initialization.
+                unsafe { read_volatile(self.ibi_status_ptr(index)) }
+            },
+        )? else {
+            return Ok(None);
+        };
         let ptr = self.ibi_status_ptr(idx);
-
-        let raw = unsafe { read_volatile(ptr) };
 
         let response = TargetResponse::parse(raw);
         let status = response.status;
@@ -1450,14 +1476,16 @@ impl Ring {
 
         self.copy_ibi_data(&mut output[..len]);
 
-        // Finish reading DMA memory before returning ownership.
+        // Re-arm the sentinel before returning this slot, including ring wrap.
+        // SAFETY: the completed slot is still software-owned; all status and
+        // payload bytes have been copied before the hardware dequeue update.
+        unsafe { write_volatile(ptr, TARGET_RX_UNWRITTEN) };
         super::cpu::io_barrier();
 
         let next = (idx + 1) % IBI_STATUS_RING_ENTRIES;
-
         self.advance_ibi_status(next, chunks);
-
-        self.ack_events(intr & (INTR_IBI_READY | INTR_IBI_RING_FULL));
+        // No ACK after copying: a READY arriving during consumption must
+        // remain pending. Queued records can also progress without a new IRQ.
 
         if let Some(trace) = self.trace {
             trace(format_args!(
@@ -1777,8 +1805,17 @@ impl Ring {
 #[derive(Clone, Copy)]
 enum CommandPhase {
     Event,
-    DmaIdle,
-    Response,
+    DmaIdle { event_status: u32 },
+    Response { event_status: u32 },
+}
+impl CommandPhase {
+    fn diagnostic(self) -> (&'static str, u32) {
+        match self {
+            Self::Event => ("event", 0),
+            Self::DmaIdle { event_status } => ("dma-idle", event_status),
+            Self::Response { event_status } => ("response", event_status),
+        }
+    }
 }
 impl Ring {
     fn require_active(&self) -> DmaResult<()> {
@@ -1824,14 +1861,55 @@ impl super::completion::Operation for DmaCommandOperation<'_> {
 
 impl Drop for DmaCommandOperation<'_> {
     fn drop(&mut self) {
-        // Cancellation/timeout must not permit reuse of in-flight SRAM.
+        // Cancellation/timeout must not permit reuse of in-flight DMA memory.
         // IBI draining remains available for the diagnostic response bypass.
         if !self.completed {
             self.ring.commands.command_faulted.set(true);
+            self.ring.trace_command_failure(self.pending, self.phase);
         }
     }
 }
 impl Ring {
+    fn trace_command_failure(&self, pending: PendingCommand, phase: CommandPhase) {
+        let Some(trace) = self.failure_trace.or(self.trace) else {
+            return;
+        };
+        // The pending command was validated against this owned descriptor slot.
+        // Capture once before any UART output, stop, reset or OP1 update.
+        // Reading RAM is non-destructive and does not return ownership to HCI.
+        super::cpu::io_barrier();
+        let command = self.command_ptr(pending.slot);
+        let response = self.response_ptr(pending.slot);
+        let mut words = [0u32; 7]; // V2: four command words plus three buffer words.
+        let count = pending
+            .command
+            .words()
+            .len()
+            .saturating_add(3)
+            .min(words.len())
+            .min(self.command_stride / 4);
+        for (index, value) in words.iter_mut().take(count).enumerate() {
+            // SAFETY: reads are bounded by command_stride in the allocated
+            // descriptor slot; its memory claim is still held by the ring.
+            *value = unsafe { read_volatile(command.add(index)) };
+        }
+        let (phase, event_status) = phase.diagnostic();
+        let failure = super::diagnostics::DmaCommandFailure {
+            bus: self.regs.bus(),
+            phase,
+            event_status,
+            slot: pending.slot,
+            expected_tid: pending.tid,
+            command_cpu: command as usize,
+            response_cpu: response as usize,
+            // SAFETY: aligned response word within the owned response ring.
+            response: unsafe { read_volatile(response) },
+            words,
+            count,
+        };
+        failure.trace(&self.regs, trace);
+    }
+
     fn require_command_ready(&self) -> DmaResult<()> {
         self.completion
             .check_active()
@@ -1867,6 +1945,41 @@ impl Ring {
     }
 }
 
+/// Probe one target RX word without releasing its slot or chunks. The callbacks
+/// keep hardware access in the Ring's PAC facade and permit ordering regressions
+/// to be exercised without MMIO. None can mean pending DMA writeback, not empty.
+fn poll_target_rx_word(
+    deq: usize,
+    intr: u32,
+    acknowledge: impl FnOnce(u32),
+    read_enqueue: impl FnOnce() -> usize,
+    wdma_busy: impl FnOnce() -> bool,
+    read_status: impl FnOnce(usize) -> u32,
+) -> DmaResult<Option<u32>> {
+    // ACK before sampling the producer pointer, as in Zephyr. READY is a wakeup
+    // hint, not a prerequisite on each poll: it can coalesce, or its ACK can
+    // precede a later OP2 update. Requiring another READY would strand that slot.
+    let ack = intr & (INTR_IBI_READY | INTR_IBI_RING_FULL);
+    if ack != 0 {
+        acknowledge(ack);
+    }
+    super::cpu::io_barrier();
+    let enq = read_enqueue();
+    if deq >= IBI_STATUS_RING_ENTRIES || enq >= IBI_STATUS_RING_ENTRIES {
+        return Err(DmaError::Fault("invalid target RX status ring pointer"));
+    }
+    if enq == deq || wdma_busy() {
+        return Ok(None);
+    }
+
+    // A posted OP2 update alone cannot publish untouched memory. Check WDMA
+    // idle and the sentinel separately, and leave ownership intact on retry.
+    // The completion adapter uses timed rechecks if no further IRQ arrives.
+    super::cpu::io_barrier();
+    let raw = read_status(deq);
+    Ok((raw != TARGET_RX_UNWRITTEN).then_some(raw))
+}
+
 fn target_rx_chunks(response: TargetResponse) -> usize {
     (response.received_len() + IBI_CHUNK_SIZE - 1) / IBI_CHUNK_SIZE
 }
@@ -1900,6 +2013,164 @@ mod ownership_tests {
         assert_eq!(wrapped, 0xa57f0300);
         assert_eq!(replace_pointer(wrapped, 8, 0), 0xa57f0000);
         assert_eq!(replace_pointer(wrapped, 16, 0), 0xa5000300);
+    }
+}
+
+#[cfg(test)]
+mod target_rx_publication_tests {
+    use super::*;
+    use core::cell::Cell;
+
+    struct Model {
+        irq: Cell<u32>,
+        enq: Cell<usize>,
+        busy: Cell<bool>,
+        words: [Cell<u32>; IBI_STATUS_RING_ENTRIES],
+        acks: Cell<usize>,
+        reads: Cell<usize>,
+        notify_on_read: Cell<bool>,
+    }
+
+    impl Model {
+        fn new() -> Self {
+            Self {
+                irq: Cell::new(0),
+                enq: Cell::new(0),
+                busy: Cell::new(false),
+                words: core::array::from_fn(|_| Cell::new(TARGET_RX_UNWRITTEN)),
+                acks: Cell::new(0),
+                reads: Cell::new(0),
+                notify_on_read: Cell::new(false),
+            }
+        }
+
+        fn write(&self, slot: usize, raw: u32) {
+            self.words.get(slot).expect("test slot").set(raw);
+        }
+
+        fn poll(&self, deq: usize) -> DmaResult<Option<u32>> {
+            poll_target_rx_word(
+                deq,
+                self.irq.get(),
+                |mask| {
+                    self.acks.set(self.acks.get() + 1);
+                    self.irq.set(self.irq.get() & !mask);
+                },
+                || self.enq.get(),
+                || self.busy.get(),
+                |slot| {
+                    self.reads.set(self.reads.get() + 1);
+                    if self.notify_on_read.replace(false) {
+                        self.irq.set(self.irq.get() | INTR_IBI_READY);
+                    }
+                    self.words.get(slot).expect("validated slot").get()
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn ready_before_enqueue_does_not_require_a_second_irq() {
+        let model = Model::new();
+        model.irq.set(INTR_IBI_READY);
+        assert_eq!(model.poll(0), Ok(None));
+        assert_eq!(model.acks.get(), 1);
+        assert_eq!(model.reads.get(), 0);
+        model.write(0, 0x0c07_0000);
+        model.enq.set(1);
+        assert_eq!(model.irq.get(), 0);
+        assert_eq!(model.poll(0), Ok(Some(0x0c07_0000)));
+        assert_eq!(model.acks.get(), 1);
+    }
+
+    #[test]
+    fn delayed_writeback_and_zero_status_keep_distinct_meanings() {
+        let model = Model::new();
+        model.enq.set(1);
+        model.irq.set(INTR_IBI_READY);
+        model.busy.set(true);
+        assert_eq!(model.poll(0), Ok(None));
+        assert_eq!(model.reads.get(), 0);
+        model.busy.set(false);
+        // OP2 is visible but the DMA status word is still untouched.
+        assert_eq!(model.poll(0), Ok(None));
+        model.write(0, 0);
+        // Zero is an actual status value, not a reason to discard a record.
+        assert_eq!(model.poll(0), Ok(Some(0)));
+        assert_eq!(model.acks.get(), 1);
+    }
+
+    #[test]
+    fn coalesced_records_remain_readable_across_wrap_and_reuse() {
+        let model = Model::new();
+        let last = IBI_STATUS_RING_ENTRIES - 1;
+        model.enq.set(2);
+        model.irq.set(INTR_IBI_READY);
+        let records = [(last, 0x0c07_0000), (0, 0x0c80_0001), (1, 0x0800_0008)];
+        for (slot, raw) in records {
+            model.write(slot, raw);
+        }
+        for (slot, raw) in records {
+            assert_eq!(model.poll(slot), Ok(Some(raw)));
+            // Model the caller's sentinel store before returning the slot.
+            model.write(slot, TARGET_RX_UNWRITTEN);
+        }
+        assert_eq!(model.acks.get(), 1);
+        assert_eq!(model.poll(2), Ok(None));
+        // On a later wrap, a posted producer pointer cannot reuse stale data.
+        model.enq.set(0);
+        assert_eq!(model.poll(last), Ok(None));
+        model.write(last, 0x0c81_0001);
+        assert_eq!(model.poll(last), Ok(Some(0x0c81_0001)));
+    }
+
+    #[test]
+    fn later_enqueue_after_first_record_is_not_stranded() {
+        let model = Model::new();
+        model.irq.set(INTR_IBI_READY);
+        model.enq.set(1);
+        model.write(0, 0x0c07_0000);
+        assert_eq!(model.poll(0), Ok(Some(0x0c07_0000)));
+        assert_eq!(model.poll(1), Ok(None));
+        // A coalesced READY was already cleared, but OP2 arrives later.
+        model.enq.set(2);
+        assert_eq!(model.poll(1), Ok(None));
+        model.write(1, 0x0c80_0001);
+        assert_eq!(model.poll(1), Ok(Some(0x0c80_0001)));
+        assert_eq!(model.acks.get(), 1);
+    }
+
+    #[test]
+    fn ready_during_status_read_is_retained_for_the_next_poll() {
+        let model = Model::new();
+        model.irq.set(INTR_IBI_READY);
+        model.enq.set(2);
+        model.write(0, 0x0c07_0000);
+        model.write(1, 0x0c80_0001);
+        model.notify_on_read.set(true);
+        assert_eq!(model.poll(0), Ok(Some(0x0c07_0000)));
+        assert_eq!(model.irq.get(), INTR_IBI_READY);
+        assert_eq!(model.acks.get(), 1);
+        assert_eq!(model.poll(1), Ok(Some(0x0c80_0001)));
+        assert_eq!(model.irq.get(), 0);
+        assert_eq!(model.acks.get(), 2);
+    }
+
+    #[test]
+    fn ring_full_ack_preserves_command_completion_and_checks_bounds() {
+        const COMMAND_COMPLETE: u32 = 1 << 11;
+        let model = Model::new();
+        model.irq.set(INTR_IBI_RING_FULL | COMMAND_COMPLETE);
+        model.enq.set(1);
+        model.write(0, 0x0800_0001);
+        assert_eq!(model.poll(0), Ok(Some(0x0800_0001)));
+        assert_eq!(model.irq.get(), COMMAND_COMPLETE);
+        assert_eq!(model.acks.get(), 1);
+        model.enq.set(IBI_STATUS_RING_ENTRIES);
+        assert!(model.poll(1).is_err());
+        model.enq.set(1);
+        assert!(model.poll(IBI_STATUS_RING_ENTRIES).is_err());
+        assert_eq!(model.reads.get(), 1);
     }
 }
 

@@ -44,7 +44,27 @@ rust_library(
     rustc_flags = ["-Copt-level=s"],
     target_compatible_with = TARGET_COMPATIBLE_WITH,
     deps = [
+        "//target/veer/ast1040:dma_region",
         "//target/veer/ast1040:pac",
+        "@rust_crates//:critical-section",
+    ],
+)
+
+# HyperRAM controller logic is independent of board LSU/cache and DMA storage.
+rust_library(
+    name = "hyperram",
+    srcs = [
+        "hyperram.rs",
+        "hyperram/registers.rs",
+    ],
+    crate_name = "aspeed_hyperram",
+    crate_root = "hyperram.rs",
+    edition = "2024",
+    aliases = {"//target/veer/ast1040:pac": "device"},
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//target/veer/ast1040:pac",
+        "//third_party/caliptra:crate_tock-registers",
         "@rust_crates//:critical-section",
     ],
 )

@@ -163,10 +163,14 @@ impl BusConfig {
 pub const CONTROLLER_BUS: u8 = 0;
 pub const TARGET_BUS: u8 = 1;
 
-// VeeR bring-up uses PIO. Reserve DMA storage only after the board supplies
-// a verified HCI DMA memory mapping and linker reservation.
+// PIO remains the default; a test selects DMA explicitly. Each enabled port
+// gets its own payload pool and descriptor/IBI storage in the linker DMA region.
 const BOARD_IO_MODE: IoMode = IoMode::Pio;
-const BOARD_DMA_PAYLOAD_BYTES: usize = 0;
+const BOARD_DMA_PAYLOAD_BYTES: usize = 4096;
+
+/// HCI DMA address for the reserved HyperRAM pool. The board must prepare
+/// the LSU mapping and cache policy before the driver can allocate from it.
+pub const DMA_BUS_BASE: Option<u32> = Some(ssmcu_dma_region::BUS_BASE);
 
 /// Board roles, identities, timing and reserved transport resources.
 /// Firmware engineers edit this table for their board/application. Slots 2..7

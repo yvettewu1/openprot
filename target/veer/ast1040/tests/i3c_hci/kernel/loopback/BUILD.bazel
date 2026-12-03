@@ -1,0 +1,19 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//target/veer/ast1040:defs.bzl", "TARGET_COMPATIBLE_WITH")
+
+rust_library(
+    name = "common",
+    srcs = ["common.rs"],
+    crate_name = "ssmcu_hci_loopback",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    visibility = [":__subpackages__"],
+    deps = [
+        "//target/veer/ast1040:console",
+        "//target/veer/ast1040:registers",
+        "//target/veer/ast1040/peripherals:i3c_hci",
+    ],
+)

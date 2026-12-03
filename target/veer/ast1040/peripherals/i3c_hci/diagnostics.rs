@@ -355,3 +355,65 @@ impl super::dma::Ring {
         Ok(result)
     }
 }
+
+// Captured by the operation owner while its DMA memory claim is still live.
+// This contains scalar values only; it never extends a DMA buffer reference.
+pub(super) struct DmaCommandFailure {
+    pub(super) bus: u8,
+    pub(super) phase: &'static str,
+    pub(super) event_status: u32,
+    pub(super) slot: usize,
+    pub(super) expected_tid: u8,
+    pub(super) command_cpu: usize,
+    pub(super) response_cpu: usize,
+    pub(super) response: u32,
+    pub(super) words: [u32; 7],
+    pub(super) count: usize,
+}
+
+impl DmaCommandFailure {
+    pub(super) fn trace(
+        &self,
+        regs: &super::registers::I3cHciRegisters,
+        trace: fn(core::fmt::Arguments<'_>),
+    ) {
+        // Snapshot all non-destructive MMIO before formatting can add delay.
+        let ring = (
+            regs.dma_ring_intr_status(),
+            regs.dma_ring_operation1(),
+            regs.dma_ring_operation2(),
+            regs.aspeed_wdma_debug_low(),
+            regs.aspeed_rdma_debug_low(),
+        );
+        let bases = (
+            regs.dma_ring_cmd_base_hi(),
+            regs.dma_ring_cmd_base_lo(),
+            regs.dma_ring_resp_base_hi(),
+            regs.dma_ring_resp_base_lo(),
+        );
+        trace(format_args!(
+            "HCI{} DMA COMMAND FAILURE: phase={} slot={} expected_tid={} EVENT={:08x} LIVE={:08x} OP1={:08x} OP2={:08x}",
+            self.bus,
+            self.phase,
+            self.slot,
+            self.expected_tid,
+            self.event_status,
+            ring.0,
+            ring.1,
+            ring.2,
+        ));
+        trace(format_args!(
+            "HCI{} DMA MEMORY: CMD_CPU={:08x} RESP_CPU={:08x} RESP_RAW={:08x} WDMA={:08x} RDMA={:08x}",
+            self.bus, self.command_cpu, self.response_cpu, self.response, ring.3, ring.4,
+        ));
+        trace(format_args!(
+            "HCI{} DMA BASES: CMD_BUS={:08x}:{:08x} RESP_BUS={:08x}:{:08x}",
+            self.bus, bases.0, bases.1, bases.2, bases.3,
+        ));
+        trace(format_args!(
+            "HCI{} DMA CMD_WORDS={:08x?}",
+            self.bus,
+            self.words.get(..self.count).unwrap_or(&[]),
+        ));
+    }
+}

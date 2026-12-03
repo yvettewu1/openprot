@@ -49,15 +49,22 @@ rust_library(
 
 rust_library(
     name = "registers",
-    srcs = ["registers.rs"],
+    srcs = [
+        "dma_memory.rs",
+        "registers.rs",
+    ],
+    crate_root = "registers.rs",
     crate_name = "ssmcu_board",
     edition = "2024",
     aliases = {":pac": "device"},
     target_compatible_with = TARGET_COMPATIBLE_WITH,
     deps = [
         ":config",
+        ":dma_region",
         ":pac",
+        "//target/veer/ast1040/peripherals:hyperram",
         "//target/veer/peripherals:wdt",
+        "//third_party/caliptra:crate_tock-registers",
         "@rust_crates//:critical-section",
     ],
 )
@@ -98,3 +105,12 @@ rust_library(
 )
 
 exports_files(["runtime.ld.jinja"])
+
+rust_library(
+    name = "dma_region",
+    srcs = ["dma_region.rs"],
+    crate_name = "ssmcu_dma_region",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = ["@rust_crates//:critical-section"],
+)

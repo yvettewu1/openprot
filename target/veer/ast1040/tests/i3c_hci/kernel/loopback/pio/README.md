@@ -2,8 +2,8 @@
 
 Standalone AST1040 SSMCU image: Pigweed kernel, HCI0 controller and HCI1 target,
 PIO and polling on both ports. It uses the existing generic I3C controller/target
-APIs and the VeeR board identities/timing. It does not enable HCI IRQ delivery,
-allocate DMA rings, or start OpenPRoT services.
+APIs and the VeeR board identities/timing. It does not enable HCI IRQ delivery, start DMA rings, or start OpenPRoT
+services. Board DMA pool storage is reserved separately but is unused by PIO.
 
 ## Build
 
@@ -21,7 +21,8 @@ Expected binary:
 bazel-bin/target/veer/ast1040/tests/i3c_hci/kernel/loopback/pio/pio.bin
 ```
 
-No build or hardware validation has been run for this SSMCU image.
+The user has confirmed this PIO image passes on hardware. The shared-loopback
+extraction and DMA preparation changes have only been reviewed as source.
 
 ## Load and wire
 
@@ -58,7 +59,7 @@ this test does not cover external-controller discovery bursts.
 Expected application output, in addition to kernel startup and PHY timing:
 
 ```text
-[INF] SSMCU LOOPBACK: HCI0 PIO -> HCI1 PIO; polling only
+[INF] SSMCU LOOPBACK: HCI0 Pio -> HCI1 Pio; polling only
 [INF] Local target DA=09
 [INF] ROUND 0 PIO PASS: len=1 write -> IBI ae 2b -> read
 [INF] ROUND 1 PIO PASS: len=3 write -> IBI ae 2b -> read

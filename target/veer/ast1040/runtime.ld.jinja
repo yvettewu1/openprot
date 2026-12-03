@@ -5,8 +5,8 @@
  * SSMCU SRAM image, following OpenPRoT PR #730 (head 4f734850f5c1):
  * code, initialized data, BSS and stacks share the kernel SRAM window.
  * kernel.ram_start_address describes app placement, not a separate kernel
- * data region. This kernel-only image leaves the rest of SRAM unused; its
- * linker allocates no DCCM (the PIC separately reserves the redirect table).
+ * data region. HCI DMA has a separate HyperRAM NOLOAD reservation.
+ * No DCCM is allocated by this script.
  */
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
@@ -14,6 +14,7 @@ ENTRY(_start)
 MEMORY {
   RAM(rwx) : ORIGIN = {{ kernel.flash_start_address | hex }},
              LENGTH = {{ kernel.flash_size_bytes }}
+  HCI_DMA(rw) : ORIGIN = 0xc0100000, LENGTH = 128K
 }
 
 SECTIONS {
@@ -53,10 +54,6 @@ SECTIONS {
   .bss (NOLOAD) : ALIGN(8) {
     _sbss = .;
     *(.bss .bss.* .sbss .sbss.* COMMON)
-    . = ALIGN(64);
-    /* No DMA resources are configured by the VeeR PIO board configuration.
-       Keep zero-sized/unused pool sections with BSS rather than in the image. */
-    *(.dma_nc .dma_nc.*)
     . = ALIGN(8);
     _ebss = .;
   } > RAM
@@ -68,11 +65,30 @@ SECTIONS {
   } > RAM
   ASSERT(_stack_start - _stack_bottom >= 8K, "SSMCU startup stack has less than 8 KiB")
 
+  /* DMA startup initializes the pools before publishing their bus addresses.
+     NOLOAD keeps them out of the streamed image and the kernel BSS clear. */
+  .dma_nc (NOLOAD) : ALIGN(64) {
+    __hci_dma_region_start = ORIGIN(HCI_DMA);
+    __hci_dma_start = .;
+    KEEP(*(.dma_nc .dma_nc.*))
+    . = ALIGN(64);
+    __hci_dma_end = .;
+    __hci_dma_region_end = ORIGIN(HCI_DMA) + LENGTH(HCI_DMA);
+  } > HCI_DMA
+  ASSERT(SIZEOF(.dma_nc) <= LENGTH(HCI_DMA), "HCI DMA pools exceed reserved HyperRAM")
+
   /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note .note.*) }
 }
 
 ASSERT(ORIGIN(RAM) == 0x21c00000, "AST1040 SSMCU entry must be in MCU SRAM")
-ASSERT(ORIGIN(RAM) + LENGTH(RAM) <= 0x21c80000, "SSMCU kernel exceeds MCU SRAM")
+ASSERT(ORIGIN(RAM) + LENGTH(RAM) <= 0x21c80000,
+       "SSMCU kernel exceeds MCU SRAM");
+ASSERT(ORIGIN(HCI_DMA) == 0xc0100000 && LENGTH(HCI_DMA) == 128K,
+       "HyperRAM reservation must match dma_region.rs");
+ASSERT(ORIGIN(HCI_DMA) + LENGTH(HCI_DMA) <= 0xc0e00000,
+       "HCI DMA overlaps HyperRAM ECC redundancy");
+ASSERT(__hci_dma_start % 64 == 0 && __hci_dma_end % 64 == 0,
+       "HCI DMA storage must be 64-byte aligned")
 /* Raw .bin loading jumps to SRAM start; ENTRY alone only affects the ELF. */
 ASSERT(_start == ORIGIN(RAM), "SSMCU reset entry must be the first loaded instruction")
 ASSERT(_sdata % 4 == 0 && _edata % 4 == 0 && _sidata % 4 == 0,

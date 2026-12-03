@@ -7,7 +7,7 @@
     // data, BSS and stacks. Reserve 256 KiB for this HCI kernel-only test.
     flash_start_address: 0x21c00000,
     flash_size_bytes: 262144,
-    // App data placement only; userspace is disabled for this image.
+    // Unused SRAM placement window; userspace is disabled. DMA uses HyperRAM.
     ram_start_address: 0x21c40000,
     ram_size_bytes: 262144,
     // No HCI PIC routing is guessed. PIO status is polled by the kernel thread.
