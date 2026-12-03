@@ -6,7 +6,7 @@ AST2700 is the external controller. It uses the public `I3cTarget` trait for the
 exchange and the shared bare-metal linker script. HCI0 is not started as a local
 controller; remove the HCI0/HCI1 loopback jumpers.
 
-The exchange and lifecycle now live in
+The CM4 lifecycle lives in
 [`bare_metal/i3c_mctp_target.rs`](../../../i3c_mctp_target.rs), shared with
 [`target_pio`](../target_pio/README.md). This entry point explicitly selects
 `IoMode::Dma`. Both target tests echo the received bytes and actual length;
@@ -102,3 +102,10 @@ masked; this tests IBI on the I3C bus with DMA completion polling, not an ISR.
 On returned failures the session attempts DMA shutdown and masks global signals.
 A failed stop keeps the driver's memory reservation and is logged. Reset/reload
 the firmware and repeat master discovery for another six-round run.
+
+## Shared CM4/SSMCU protocol
+
+The [protocol implementation](../../../../../../../../common/i3c_hci/mctp/README.md) is shared with the SSMCU external
+MCTP images. The bare-metal modules linked above now retain only CM4 lifecycle
+and result reporting (plus the PEC compatibility export). Transport choices,
+IRQ defaults, polling budgets, queue order and DMA ENEC bypass are preserved.

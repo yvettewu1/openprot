@@ -3,6 +3,7 @@
 
 load("@rules_rust//rust:defs.bzl", "rust_library")
 load("//target/ast10x0:defs.bzl", "TARGET_COMPATIBLE_WITH")
+load("//target/common/i3c_hci/mctp:defs.bzl", "mctp_protocol")
 
 package(default_visibility = ["//target/ast10x0/tests/peripherals/i3c_hci:__subpackages__"])
 exports_files(["runtime.ld", "defs.bzl"])
@@ -17,7 +18,14 @@ _SOURCES = [
     "runtime.rs",
 ]
 
+mctp_protocol(
+    name = "mctp_protocol",
+    driver = "//target/ast10x0/peripherals:i3c_hci",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+)
+
 _DEPS = [
+    ":mctp_protocol",
     "//target/ast10x0/peripherals:i3c_hci",
     "//target/ast10x0/peripherals:scu_pinctrl",
     "@ast1080_pac",

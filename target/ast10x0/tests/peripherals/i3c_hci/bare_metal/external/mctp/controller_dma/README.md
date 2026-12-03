@@ -2,7 +2,7 @@
 
 AST1040 uses `config::CONTROLLER_BUS` (HCI0 by default), DMA, and command
 format V1 to receive arbitrary target data and write the same bytes back.
-AST2700 must be an I3C target. The exchange is shared with
+AST2700 must be an I3C target. The CM4 lifecycle is shared with
 [`controller_pio`](../controller_pio/README.md) in
 [`bare_metal/i3c_mctp_controller.rs`](../../../i3c_mctp_controller.rs).
 
@@ -53,3 +53,10 @@ Expect `ROUND 0 DMA ECHO PASS` through `ROUND 5 DMA ECHO PASS` followed by
 `TEST_RESULT:PASS`. PASS checks transfers, not payload content or an MCTP
 endpoint stack. No build, test execution, or hardware validation was performed
 for this update.
+
+## Shared CM4/SSMCU protocol
+
+The [protocol implementation](../../../../../../../../common/i3c_hci/mctp/README.md) is shared with the SSMCU external
+MCTP images. The bare-metal modules linked above now retain only CM4 lifecycle
+and result reporting (plus the PEC compatibility export). Transport choices,
+IRQ defaults, polling budgets, queue order and DMA ENEC bypass are preserved.

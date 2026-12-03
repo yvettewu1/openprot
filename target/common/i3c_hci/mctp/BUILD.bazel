@@ -1,0 +1,11 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+# Sources are compiled against each platform's HCI API, not both drivers at once.
+exports_files(
+    ["lib.rs", "controller.rs", "target.rs", "defs.bzl"],
+    visibility = [
+        "//target/ast10x0/tests/peripherals/i3c_hci:__subpackages__",
+        "//target/veer/ast1040/tests/i3c_hci:__subpackages__",
+    ],
+)

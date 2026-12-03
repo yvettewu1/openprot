@@ -1,0 +1,34 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//target/common/i3c_hci/mctp:defs.bzl", "mctp_protocol")
+load("//target/veer/ast1040:defs.bzl", "TARGET_COMPATIBLE_WITH")
+
+package(default_visibility = [":__subpackages__"])
+exports_files(["target.rs", "defs.bzl"])
+
+filegroup(
+    name = "system_config",
+    srcs = ["system.json5"],
+)
+
+mctp_protocol(
+    name = "protocol",
+    driver = "//target/veer/ast1040/peripherals:i3c_hci",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+)
+
+rust_library(
+    name = "mctp",
+    srcs = ["lib.rs"],
+    crate_name = "ssmcu_hci_mctp",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":protocol",
+        "//hal/dma",
+        "//target/veer/ast1040/peripherals:i3c_hci",
+        "//target/veer/ast1040/tests/i3c_hci/kernel/support",
+    ],
+)

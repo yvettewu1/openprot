@@ -6,13 +6,11 @@
 #![no_std]
 
 use aspeed_i3c_hci::{
-    CompletionMode, Controller, ControllerEvent, I3cController, I3cDevice, I3cHciCore, I3cHciError,
-    I3cHciMaster, I3cHciTarget, I3cTarget, IoMode, Ring, TargetEvent, config,
+    CompletionMode, ControllerEvent, I3cController, I3cDevice, I3cTarget, IoMode, TargetEvent,
+    config,
 };
-use ssmcu_board::LoopbackBoard;
+use ssmcu_hci_test::{Core, Result, driver_error, no_yield, snapshot};
 
-pub type Result<T> = core::result::Result<T, &'static str>;
-type Core = I3cHciCore<fn(u32)>;
 const POLLS: u32 = 1_000_000;
 const IBI: [u8; 2] = [0xae, 0x2b];
 
@@ -20,11 +18,6 @@ macro_rules! info {
     ($($arg:tt)*) => {
         console_backend::print(format_args!("[INF] {}\n", format_args!($($arg)*)))
     };
-}
-
-fn driver_error(stage: &'static str, error: I3cHciError) -> &'static str {
-    console_backend::print(format_args!("[ERR] {}: {:?}\n", stage, error));
-    stage
 }
 
 // Only used after rejecting an event, never while draining a valid PIO response.
@@ -43,8 +36,6 @@ fn unexpected_target_event(reason: &'static str, event: TargetEvent, rx: &[u8]) 
     ));
     reason
 }
-
-fn no_yield(_: u32) {}
 
 fn settle() {
     // Preserve the proven loopback's short hardware-settling delay. Iterations,
@@ -297,89 +288,6 @@ fn exercise(
     outcome.and(disabled).and(drained)
 }
 
-fn snapshot(core: &Core) {
-    let regs = core.regs();
-    console_backend::print(format_args!(
-        "[ERR] HCI{} HC={:08x} CORE={:08x} PIO={:08x} ASPEED={:08x}\n",
-        regs.bus(),
-        regs.hc_control(),
-        regs.intr_status(),
-        regs.pio_intr_status(),
-        regs.aspeed_status()
-    ));
-    if core.selected_io() == Some(IoMode::Dma) {
-        // Capture before UART output adds delay. All reads use the PAC facade
-        // and are non-destructive; never pop a FIFO or acknowledge an event.
-        let ring = (
-            regs.dma_ring_control(),
-            regs.dma_ring_status(),
-            regs.dma_ring_intr_status(),
-            regs.dma_ring_operation1(),
-            regs.dma_ring_operation2(),
-            regs.dma_ring_chunk_control(),
-        );
-        let engines = (
-            regs.aspeed_wdma_debug_low(),
-            regs.aspeed_rdma_debug_low(),
-            regs.dma_ring_cr_setup(),
-            regs.dma_ring_intr_status_enable(),
-        );
-        console_backend::print(format_args!(
-            "[ERR] HCI{} DMA CONTROL={:08x} STATUS={:08x} INTR={:08x} OP1={:08x} OP2={:08x} CHUNK={:08x}\n",
-            regs.bus(),
-            ring.0,
-            ring.1,
-            ring.2,
-            ring.3,
-            ring.4,
-            ring.5,
-        ));
-        console_backend::print(format_args!(
-            "[ERR] HCI{} DMA WDMA={:08x} RDMA={:08x} CR_SETUP={:08x} STATUS_EN={:08x}\n",
-            regs.bus(),
-            engines.0,
-            engines.1,
-            engines.2,
-            engines.3,
-        ));
-    }
-}
-
-fn dma_command_failure(args: core::fmt::Arguments<'_>) {
-    console_backend::print(format_args!("[ERR] {}\n", args));
-}
-
-fn init_ring(core: &Core, memory: &dyn openprot_hal_dma::DmaMapper) -> Result<Ring> {
-    let ring = Ring::init(core, memory)
-        .map_err(|e| driver_error("DMA ring init", e.into()))?
-        .with_failure_trace(dma_command_failure);
-    // Status generation stays enabled; HCI sources are polled without a PIC route.
-    core.disable_irq_signals();
-    let regs = core.regs();
-    let (command_stride, response_stride) = regs.dma_descriptor_sizes();
-    info!(
-        "HCI{} DMA: cmd={:08x} resp={:08x} IBI status={:08x} data={:08x} strides={}/{}/{}",
-        regs.bus(),
-        regs.dma_ring_cmd_base_lo(),
-        regs.dma_ring_resp_base_lo(),
-        regs.dma_ring_ibi_status_base_lo(),
-        regs.dma_ring_ibi_data_base_lo(),
-        command_stride,
-        response_stride,
-        regs.dma_ibi_status_stride(),
-    );
-    info!(
-        "HCI{} DMA RUN: CONTROL={:08x} STATUS={:08x} INTR={:08x} WDMA={:08x} RDMA={:08x}",
-        regs.bus(),
-        regs.dma_ring_control(),
-        regs.dma_ring_status(),
-        regs.dma_ring_intr_status(),
-        regs.aspeed_wdma_debug_low(),
-        regs.aspeed_rdma_debug_low(),
-    );
-    Ok(ring)
-}
-
 fn run_ports(
     controller_io: IoMode,
     target_io: IoMode,
@@ -387,11 +295,6 @@ fn run_ports(
 ) -> Result<()> {
     let controller_bus = config::CONTROLLER_BUS;
     let target_bus = config::TARGET_BUS;
-    if controller_bus != 0 || target_bus != 1 {
-        return Err("SSMCU board setup currently requires HCI0 controller and HCI1 target");
-    }
-    let controller_config = config::bus_config(controller_bus)
-        .map_err(|e| driver_error("controller board config", e))?;
     let target_config =
         config::bus_config(target_bus).map_err(|e| driver_error("target board config", e))?;
     let identity = target_config
@@ -415,50 +318,15 @@ fn run_ports(
             .init_configured()
             .map_err(|e| driver_error("target init", e))?;
         target_core.trace_timing(|args| info!("{}", args));
-        let mut target = I3cHciTarget::new(target_core.regs(), no_yield as fn(u32))
-            .with_poll_budget(target_config.poll_budget);
-        if target_io == IoMode::Dma {
-            target = target
-                // Bring-up diagnostics for the target status/response rings.
-                // The existing trace includes raw status before OP1 returns the
-                // entry. PIO receive formatting remains disabled.
-                .with_dma(init_ring(&target_core, memory)?.with_trace(|args| info!("{}", args)))
-                .map_err(|e| driver_error("target DMA attachment", e))?;
-        }
+        let mut target = ssmcu_hci_test::target(&target_core, memory, true)?;
         let outcome = (|| {
-            target
-                .configure(&identity)
-                .map_err(|e| driver_error("target identity", e))?;
-            target
-                .enable_with_mode(target_config.role.init_mode())
-                .map_err(|e| driver_error("target enable", e))?;
-            // enable_with_mode configures PIO signaling; polling needs status
-            // generation but no signal to the CPU.
-            target_core.disable_irq_signals();
             controller_core
                 .init_configured()
                 .map_err(|e| driver_error("controller init", e))?;
             controller_core.trace_timing(|args| info!("{}", args));
             controller_core.disable_irq_signals();
 
-            let format = controller_core
-                .command_descriptor()
-                .ok_or("missing command format")?;
-            let mut master = I3cHciMaster::new(
-                controller_core.regs(),
-                controller_core.sections(),
-                controller_config.scl_hz,
-                no_yield as fn(u32),
-            )
-            .with_poll_budget(controller_config.poll_budget)
-            .with_command_descriptor(format);
-            if controller_io == IoMode::Dma {
-                master = master
-                    .with_dma(init_ring(&controller_core, memory)?)
-                    .map_err(|e| driver_error("controller DMA attachment", e))?;
-            }
-            let mut controller = Controller::<_, 4>::from_master(master)
-                .map_err(|e| driver_error("controller session", e))?;
+            let mut controller = ssmcu_hci_test::controller::<4>(&controller_core, memory)?;
             let tested = exercise(&mut controller, &mut target, identity.pid, &controller_core);
             if tested.is_err() {
                 info!("FAILURE BEFORE SESSION SHUTDOWN: capturing both HCI ports");
@@ -500,55 +368,19 @@ fn run_ports(
 /// DMA requires exclusive ownership of the shared I3C DMA engine and a
 /// prepared HyperRAM pool. Other cores must not use HCI DMA or HyperRAM.
 pub fn run(controller_io: IoMode, target_io: IoMode) -> Result<()> {
-    let mut board = LoopbackBoard::take().ok_or("HCI ports already owned")?;
-    let dma = controller_io == IoMode::Dma || target_io == IoMode::Dma;
-    let outcome = (|| {
-        if dma {
-            // SAFETY: this standalone image owns HCI0/1, shared DMA, HyperRAM and
-            // its LSU/cache policy. No CM4 service or other memory client is active.
-            let memory = unsafe { board.prepare_dma() }?;
-            info!(
-                "HyperRAM {}: CPU={:08x} BUS={:08x} bytes={} LSU={:08x}",
-                if memory.reused {
-                    "reused"
-                } else {
-                    "initialized"
-                },
-                memory.cpu_base,
-                memory.bus_base,
-                memory.bytes,
-                memory.lsu_map
-            );
-            info!(
-                "HyperRAM DMA memory PASS: CACHE={:08x}/{:08x} CTRL={:08x} PHY={:08x}/{:08x}",
-                memory.cache_regions, memory.cache_global, memory.control, memory.phy0, memory.phy1
-            );
-            let scu = board.dma_setup_snapshot();
-            info!(
-                "DMA SCU readback: 200={:08x} 220={:08x} 240={:08x} 280={:08x} 284={:08x}",
-                scu.reset_200,
-                scu.dma_reset_220,
-                scu.clock_stop_240,
-                scu.clock_select_280,
-                scu.clock_select_284,
-            );
-        } else {
-            board.prepare();
-        }
-        info!(
-            "SSMCU LOOPBACK: HCI0 {:?} -> HCI1 {:?}; polling only",
-            controller_io, target_io
-        );
-        info!("Wire LV SCL0-SCL1 and SDA0-SDA1; isolate AST2700; CM4 must not own HCI");
-        run_ports(controller_io, target_io, &board.hci_dma_memory())
-    })();
-    // SAFETY: run_ports has returned and all its sessions/rings have dropped;
-    // no HCI ISR is registered. Reset can now stop hardware even after a failed
-    // ring shutdown, before restoring the mapping. This also runs when memory
-    // preparation fails before any session exists.
-    let stopped = unsafe { board.stop() };
-    if let Err(error) = stopped {
-        console_backend::print(format_args!("[ERR] Board cleanup failed: {}\n", error));
+    // SAFETY: this standalone image owns both ports and shared memory policy.
+    // run_ports ends every session/ring before returning; no ISR is registered.
+    unsafe {
+        ssmcu_hci_test::with_board(
+            controller_io == IoMode::Dma || target_io == IoMode::Dma,
+            |memory| {
+                info!(
+                    "SSMCU LOOPBACK: HCI0 {:?} -> HCI1 {:?}; polling only",
+                    controller_io, target_io
+                );
+                info!("Wire LV SCL0-SCL1 and SDA0-SDA1; isolate AST2700; CM4 must not own HCI");
+                run_ports(controller_io, target_io, memory)
+            },
+        )
     }
-    outcome.and(stopped)
 }

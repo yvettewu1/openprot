@@ -14,7 +14,7 @@ rust_library(
     deps = [
         "//hal/dma",
         "//target/veer/ast1040:console",
-        "//target/veer/ast1040:registers",
         "//target/veer/ast1040/peripherals:i3c_hci",
+        "//target/veer/ast1040/tests/i3c_hci/kernel/support",
     ],
 )

@@ -1,0 +1,10 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("//target/veer/ast1040/tests/i3c_hci/kernel/external/mctp:defs.bzl", "mctp_image")
+
+mctp_image(
+    name = "controller_pio",
+    role = "controller",
+    io = "pio",
+)

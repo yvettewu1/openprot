@@ -73,3 +73,10 @@ NVIC is masked by default. The optional IRQ setting retains the existing
 ISR-latch/task-polling path and shared registration/cleanup; it is not a Pigweed
 sleeping/wakeup test. No build, test execution, or hardware validation was
 performed for the echo update.
+
+## Shared CM4/SSMCU protocol
+
+The [protocol implementation](../../../../../../../../common/i3c_hci/mctp/README.md) is shared with the SSMCU external
+MCTP images. The bare-metal modules linked above now retain only CM4 lifecycle
+and result reporting (plus the PEC compatibility export). Transport choices,
+IRQ defaults, polling budgets, queue order and DMA ENEC bypass are preserved.

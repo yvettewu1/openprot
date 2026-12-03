@@ -124,3 +124,10 @@ target. Hardware faults return `TargetTransfersCancelled`; exhaustion of static
 IRQ storage returns `TargetIrqOverflow` after recovery. Reset/resume timeout
 requires session reinitialization. No cancelled transfer is retried automatically.
 DMA, IBI framing, and the separate DMA controller ENEC response bypass are unchanged.
+
+## Shared CM4/SSMCU protocol
+
+The [protocol implementation](../../../../../../../../common/i3c_hci/mctp/README.md) is shared with the SSMCU external
+MCTP images. The bare-metal modules linked above now retain only CM4 lifecycle
+and result reporting (plus the PEC compatibility export). Transport choices,
+IRQ defaults, polling budgets, queue order and DMA ENEC bypass are preserved.

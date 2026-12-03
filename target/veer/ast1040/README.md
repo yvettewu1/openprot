@@ -290,3 +290,11 @@ Build //target/veer/ast1040/tests/hyperram/kernel:hyperram on this platform.
 It exercises word/address patterns, walking bits, byte lanes and halfword lanes.
 Its PASS establishes CPU memory access only; use the DMA loopback afterward
 to check HCI access to the bus address.
+
+## External MCTP tests against AST2700
+
+[External MCTP tests](tests/i3c_hci/kernel/external/mctp/README.md) provide
+controller_dma, controller_pio, target_dma and target_pio images. They share
+CM4's echo protocol and the SSMCU loopback board/session support. HCI completion
+remains polling-only; no PIC IRQ mapping is added. The guide includes build
+labels, SSMCU image loading, wiring and AST2700 commands.
