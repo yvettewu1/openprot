@@ -25,11 +25,28 @@ const AST_UART_LSR: *const u32 = core::ptr::without_provenance(0x34c3_3c14);
 #[cfg(feature = "ast1080")]
 const AST_UART_LSR_THRE: u32 = 1 << 5;
 
-struct Uart;
+struct Uart {
+    #[cfg(feature = "ast1080")]
+    previous_was_cr: bool,
+}
 
 impl Uart {
     #[cfg(feature = "ast1080")]
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        for &byte in buf {
+            // Normalize LF once for kernel logs and callers of the console API.
+            // Track CR across writes so existing CRLF sequences stay unchanged.
+            if byte == b'\n' && !self.previous_was_cr {
+                self.write_raw(b"\r")?;
+            }
+            self.write_raw(core::slice::from_ref(&byte))?;
+            self.previous_was_cr = byte == b'\r';
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "ast1080")]
+    fn write_raw(&mut self, buf: &[u8]) -> Result<()> {
         for &byte in buf.iter() {
             // SAFETY: fixed MMIO addresses of the AST1080 UART.
             unsafe {
@@ -63,7 +80,10 @@ impl Uart {
     }
 }
 
-static UART: SpinLock<arch_riscv::Arch, Uart> = SpinLock::new(Uart);
+static UART: SpinLock<arch_riscv::Arch, Uart> = SpinLock::new(Uart {
+    #[cfg(feature = "ast1080")]
+    previous_was_cr: false,
+});
 
 #[unsafe(no_mangle)]
 pub fn console_backend_write_all(buf: &[u8]) -> Result<()> {
