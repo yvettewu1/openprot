@@ -3,5 +3,6 @@
 
 exports_files([
     "ast1060_pac.BUILD.bazel",
+    "ast1080_cptra_ss_pac.BUILD.bazel",
     "vcell.BUILD.bazel",
 ])

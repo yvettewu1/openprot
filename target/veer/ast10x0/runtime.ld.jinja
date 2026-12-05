@@ -1,0 +1,162 @@
+/*
+ * Licensed under the Apache-2.0 license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * SSMCU SRAM image, following OpenPRoT PR #730 (head 4f734850f5c1):
+ * code, initialized data, BSS and stacks share the kernel SRAM window.
+ * kernel.ram_start_address describes app placement, not a separate kernel
+ * data region. HCI DMA has a separate internal HyperRAM NOLOAD reservation:
+ * CPU/LSU 0xc0100000 (selector zero), HCI/CM4 offset 0x00100000.
+ * No DCCM is allocated by this script.
+ */
+OUTPUT_ARCH(riscv)
+ENTRY(_start)
+
+MEMORY {
+  RAM(rwx) : ORIGIN = {{ kernel.flash_start_address | hex }},
+             LENGTH = {{ kernel.flash_size_bytes }}
+  HCI_DMA(rw) : ORIGIN = 0xc0100000, LENGTH = 128K
+}
+
+SECTIONS {
+  .code : ALIGN(4) {
+    _code_start = .;
+    KEEP(*(.init))
+    KEEP(*(.init.rust))
+    *(.text .text.* .trap .trap.*)
+    *(.rodata .rodata.* .srodata .srodata.*)
+    . = ALIGN(4);
+    PROVIDE_HIDDEN(__preinit_array_start = .);
+    KEEP(*(.preinit_array*))
+    PROVIDE_HIDDEN(__preinit_array_end = .);
+    PROVIDE_HIDDEN(__init_array_start = .);
+    KEEP(*(SORT(.init_array.*)))
+    KEEP(*(.init_array*))
+    PROVIDE_HIDDEN(__init_array_end = .);
+    PROVIDE_HIDDEN(__fini_array_start = .);
+    KEEP(*(SORT(.fini_array.*)))
+    KEEP(*(.fini_array*))
+    PROVIDE_HIDDEN(__fini_array_end = .);
+    . = ALIGN(4);
+    _code_end = .;
+  } > RAM
+
+  .data : ALIGN(8) {
+    _sdata = .;
+    PROVIDE(__global_pointer$ = . + 0x800);
+    /* Cover every initialized-data family handled by riscv-rt 0.12.2. */
+    *(.data .data.* .sdata .sdata.* .sdata2 .sdata2.*)
+    . = ALIGN(8);
+    _edata = .;
+  } > RAM
+  _sidata = LOADADDR(.data);
+  _kernel_end = LOADADDR(.data) + SIZEOF(.data);
+
+  .bss (NOLOAD) : ALIGN(8) {
+    _sbss = .;
+    *(.bss .bss.* .sbss .sbss.* COMMON)
+    . = ALIGN(8);
+    _ebss = .;
+  } > RAM
+
+  .stack (NOLOAD) : ALIGN(16) {
+    _stack_bottom = .;
+    . = ORIGIN(RAM) + LENGTH(RAM);
+    _stack_start = .;
+  } > RAM
+  ASSERT(_stack_start - _stack_bottom >= 8K, "SSMCU startup stack has less than 8 KiB")
+
+  /* DMA startup initializes the pools before publishing their bus addresses.
+     NOLOAD keeps them out of the streamed image and the kernel BSS clear. */
+  .dma_nc (NOLOAD) : ALIGN(64) {
+    __hci_dma_region_start = ORIGIN(HCI_DMA);
+    __hci_dma_start = .;
+    KEEP(*(.dma_nc .dma_nc.*))
+    . = ALIGN(64);
+    __hci_dma_end = .;
+    __hci_dma_region_end = ORIGIN(HCI_DMA) + LENGTH(HCI_DMA);
+  } > HCI_DMA
+  ASSERT(SIZEOF(.dma_nc) <= LENGTH(HCI_DMA), "HCI DMA pools exceed reserved HyperRAM")
+
+  /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note .note.*) }
+}
+
+ASSERT(ORIGIN(RAM) == 0x21c00000, "AST10x0 SSMCU entry must be in MCU SRAM")
+ASSERT(ORIGIN(RAM) + LENGTH(RAM) <= 0x21c80000,
+       "SSMCU kernel exceeds MCU SRAM");
+ASSERT(ORIGIN(HCI_DMA) == 0xc0100000 && LENGTH(HCI_DMA) == 128K,
+       "HyperRAM reservation must match dma_region.rs");
+ASSERT(ORIGIN(HCI_DMA) + LENGTH(HCI_DMA) <= 0xc0e00000,
+       "HCI DMA overlaps HyperRAM ECC redundancy");
+ASSERT(__hci_dma_start % 64 == 0 && __hci_dma_end % 64 == 0,
+       "HCI DMA storage must be 64-byte aligned")
+/* Raw .bin loading jumps to SRAM start; ENTRY alone only affects the ELF. */
+ASSERT(_start == ORIGIN(RAM), "SSMCU reset entry must be the first loaded instruction")
+ASSERT(_sdata % 4 == 0 && _edata % 4 == 0 && _sidata % 4 == 0,
+       "SSMCU initialized data must be word aligned")
+ASSERT(_sbss % 4 == 0 && _ebss % 4 == 0,
+       "SSMCU zero-initialized data must be word aligned")
+ASSERT(_sidata == _sdata, "SSMCU SRAM data must load at its runtime address")
+ASSERT(_edata <= _sbss && _ebss <= _stack_bottom,
+       "SSMCU data, BSS and startup stack must not overlap")
+ASSERT(_stack_start % 16 == 0, "SSMCU startup stack must be ABI aligned")
+
+REGION_ALIAS("REGION_TEXT", RAM);
+REGION_ALIAS("REGION_RODATA", RAM);
+REGION_ALIAS("REGION_DATA", RAM);
+REGION_ALIAS("REGION_BSS", RAM);
+REGION_ALIAS("REGION_HEAP", RAM);
+REGION_ALIAS("REGION_STACK", RAM);
+
+_stext = ORIGIN(RAM);
+_ram_start = ORIGIN(RAM);
+_ram_end = ORIGIN(RAM) + LENGTH(RAM);
+_max_hart_id = 0;
+_hart_stack_size = 8K;
+_heap_size = 0;
+_sheap = _ebss;
+_eheap = _ebss;
+
+_pw_static_init_flash_start = _sidata;
+_pw_static_init_ram_start = _sdata;
+_pw_static_init_ram_end = _edata;
+_pw_zero_init_ram_start = _sbss;
+_pw_zero_init_ram_end = _ebss;
+pw_boot_stack_low_addr = _stack_bottom;
+pw_boot_stack_high_addr = _stack_start;
+pw_boot_heap_low_addr = _sheap;
+pw_boot_heap_high_addr = _eheap;
+
+PROVIDE(InstructionMisaligned = ExceptionHandler);
+PROVIDE(InstructionFault = ExceptionHandler);
+PROVIDE(IllegalInstruction = ExceptionHandler);
+PROVIDE(Breakpoint = ExceptionHandler);
+PROVIDE(LoadMisaligned = ExceptionHandler);
+PROVIDE(LoadFault = ExceptionHandler);
+PROVIDE(StoreMisaligned = ExceptionHandler);
+PROVIDE(StoreFault = ExceptionHandler);
+PROVIDE(UserEnvCall = ExceptionHandler);
+PROVIDE(SupervisorEnvCall = ExceptionHandler);
+PROVIDE(MachineEnvCall = ExceptionHandler);
+PROVIDE(InstructionPageFault = ExceptionHandler);
+PROVIDE(LoadPageFault = ExceptionHandler);
+PROVIDE(StorePageFault = ExceptionHandler);
+PROVIDE(SupervisorSoft = DefaultHandler);
+PROVIDE(MachineSoft = DefaultHandler);
+PROVIDE(SupervisorTimer = DefaultHandler);
+PROVIDE(MachineTimer = DefaultHandler);
+PROVIDE(SupervisorExternal = DefaultHandler);
+PROVIDE(MachineExternal = DefaultHandler);
+PROVIDE(DefaultHandler = DefaultInterruptHandler);
+PROVIDE(ExceptionHandler = DefaultExceptionHandler);
+PROVIDE(__pre_init = default_pre_init);
+PROVIDE(_setup_interrupts = default_setup_interrupts);
+PROVIDE(_mp_hook = default_mp_hook);
+PROVIDE(_start_trap = default_start_trap);
+
+pw_bloat_config_memory_region_FLASH_start = ORIGIN(RAM);
+pw_bloat_config_memory_region_FLASH_end = ORIGIN(RAM) + LENGTH(RAM);
+pw_bloat_config_memory_region_RAM_start = ORIGIN(RAM);
+pw_bloat_config_memory_region_RAM_end = ORIGIN(RAM) + LENGTH(RAM);
+
+{% include "pigweed_linker_sections.ld.jinja" %}

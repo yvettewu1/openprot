@@ -1,0 +1,44 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//target/veer/ast10x0:defs.bzl", "TARGET_COMPATIBLE_WITH")
+
+package(default_visibility = [":__subpackages__"])
+exports_files(["target.rs", "defs.bzl"])
+
+filegroup(
+    name = "system_config",
+    srcs = ["system.json5"],
+)
+
+rust_library(
+    name = "protocol",
+    srcs = [
+        "protocol/lib.rs",
+        "protocol/controller.rs",
+        "protocol/target.rs",
+    ],
+    crate_name = "hci_mctp_test",
+    crate_root = "protocol/lib.rs",
+    aliases = {"//target/veer/ast10x0/peripherals:i3c_hci": "i3c_hci"},
+    edition = "2024",
+    # Preserve the tight PIO response drain loop.
+    rustc_flags = ["-Copt-level=s"],
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = ["//target/veer/ast10x0/peripherals:i3c_hci"],
+)
+
+rust_library(
+    name = "mctp",
+    srcs = ["lib.rs"],
+    crate_name = "ssmcu_hci_mctp",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":protocol",
+        "//hal/dma",
+        "//target/veer/ast10x0/peripherals:i3c_hci",
+        "//target/veer/ast10x0/tests/i3c_hci/support",
+    ],
+)

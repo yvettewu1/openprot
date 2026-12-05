@@ -1,0 +1,121 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@pigweed//pw_build:merge_flags.bzl", "flags_from_dict")
+load("@pigweed//pw_kernel:flags.bzl", "KERNEL_DEVICE_COMMON_FLAGS")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load(":defs.bzl", "TARGET_COMPATIBLE_WITH")
+
+package(default_visibility = [":__subpackages__"])
+
+constraint_setting(name = "ssmcu_board")
+
+constraint_value(
+    name = "ssmcu",
+    constraint_setting = ":ssmcu_board",
+)
+
+# HCI test configuration layered on upstream VeeR AST1080/AST1040 support.
+platform(
+    name = "ast10x0",
+    parents = ["//target/veer"],
+    constraint_values = [":ssmcu"],
+    flags = flags_from_dict(KERNEL_DEVICE_COMMON_FLAGS | {
+        "//target/veer:target_type": "ast1080",
+        "@pigweed//pw_kernel/arch/riscv:veer_pic": True,
+        "@pigweed//pw_kernel/config:kernel_config": "//target/veer/ast10x0:config",
+        "@pigweed//pw_kernel/subsys/console:console_backend": "//target/veer:console",
+        # These kernel-only tests need readable UART logs; use the public backend.
+        "@pigweed//pw_log/rust:pw_log_backend": "@pigweed//pw_kernel/subsys/console:pw_log_backend_basic",
+    }),
+)
+
+# Use the SSMCU address map directly; retain an override for PAC development.
+label_flag(
+    name = "pac",
+    build_setting_default = "@ast1080_cptra_ss_pac//:ast1080_cptra_ss_pac",
+    tags = ["manual"],
+)
+
+rust_library(
+    name = "config",
+    srcs = ["config.rs"],
+    crate_name = "kernel_config",
+    aliases = {"//target/veer:config": "veer_config"},
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//target/veer:config",
+        "@pigweed//pw_kernel/config:kernel_config_interface",
+        "@pigweed//pw_kernel/lib/memory_config",
+    ],
+)
+
+rust_library(
+    name = "registers",
+    srcs = ["registers.rs"],
+    crate_root = "registers.rs",
+    crate_name = "ssmcu_board",
+    edition = "2024",
+    aliases = {":pac": "device"},
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":config",
+        ":dma_memory",
+        ":pac",
+        "//target/veer/peripherals:wdt",
+        "@rust_crates//:critical-section",
+    ],
+)
+
+rust_library(
+    name = "console",
+    srcs = ["console.rs"],
+    crate_name = "console_backend",
+    aliases = {
+        "@pigweed//pw_kernel/subsys/console": "pw_console",
+        "@pigweed//pw_kernel/subsys/console:console_backend": "platform_console",
+    },
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        "@pigweed//pw_kernel/subsys/console",
+        "@pigweed//pw_kernel/subsys/console:console_backend",
+    ],
+)
+
+rust_library(
+    name = "critical_section",
+    srcs = ["critical_section.rs"],
+    crate_name = "ssmcu_critical_section",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = ["@rust_crates//:critical-section"],
+)
+
+exports_files(["runtime.ld.jinja"])
+
+rust_library(
+    name = "dma_region",
+    srcs = ["dma_region.rs"],
+    crate_name = "ssmcu_dma_region",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = ["@rust_crates//:critical-section"],
+)
+
+# Platform memory preparation and device-specific DMA mapping, independent of HCI.
+rust_library(
+    name = "dma_memory",
+    srcs = ["dma_memory.rs"],
+    crate_name = "ssmcu_dma_memory",
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":dma_region",
+        "//hal/dma",
+        "//target/veer/ast10x0/peripherals:hyperram",
+        "//third_party/caliptra:crate_tock-registers",
+        "@rust_crates//:critical-section",
+    ],
+)

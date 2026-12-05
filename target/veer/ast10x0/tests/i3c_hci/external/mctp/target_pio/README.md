@@ -1,0 +1,9 @@
+# SSMCU MCTP target / PIO
+
+Build `//target/veer/ast10x0/tests/i3c_hci/external/mctp/target_pio:target_pio`
+with `--platforms=//target/veer/ast10x0`. Load `target_pio/target_pio.bin` from that
+Bazel output package as the SSMCU runtime image.
+
+See the [shared external MCTP guide](../README.md) for wiring, streaming boot,
+AST2700 commands, echo behavior and polling limitations. This image uses the
+same protocol as the CM4 tests and the same board/memory support as SSMCU loopback.

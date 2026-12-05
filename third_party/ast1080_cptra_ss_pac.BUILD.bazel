@@ -1,0 +1,22 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+# Pigweed owns startup and interrupt dispatch. Leave the PAC's optional "rt"
+# feature disabled so it does not provide another runtime or vector table.
+rust_library(
+    name = "ast1080_cptra_ss_pac",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "ast1080_cptra_ss_pac",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    rustc_flags = [
+        "--cap-lints=allow",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rust_crates//:riscv",
+        "@vcell",
+    ],
+)
