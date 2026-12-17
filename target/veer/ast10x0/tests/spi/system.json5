@@ -1,0 +1,15 @@
+// Licensed under the Apache-2.0 license
+// SPDX-License-Identifier: Apache-2.0
+{
+  arch: { type: "riscv" },
+  kernel: {
+    // The kernel SRAM window contains code, data, BSS and stacks.
+    flash_start_address: 0x21c00000,
+    flash_size_bytes: 262144,
+    // Userspace is disabled.
+    ram_start_address: 0x21c40000,
+    ram_size_bytes: 262144,
+    // SPI transfers use the controller read aperture and no SPI interrupt.
+    interrupt_table: { table: {} },
+  },
+}

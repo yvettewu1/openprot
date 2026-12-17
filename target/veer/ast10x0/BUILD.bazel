@@ -1,0 +1,23 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@pigweed//pw_build:merge_flags.bzl", "flags_from_dict")
+load("@pigweed//pw_kernel:flags.bzl", "KERNEL_DEVICE_COMMON_FLAGS")
+
+platform(
+    name = "ast10x0",
+    parents = ["//target/veer"],
+    flags = flags_from_dict(KERNEL_DEVICE_COMMON_FLAGS | {
+        "//target/veer:target_type": "ast1080",
+        "@pigweed//pw_kernel/arch/riscv:veer_pic": True,
+        "@pigweed//pw_kernel/config:kernel_config": "//target/veer:config",
+        "@pigweed//pw_kernel/subsys/console:console_backend": "//target/veer:console",
+        "@pigweed//pw_log/rust:pw_log_backend": "@pigweed//pw_kernel/subsys/console:pw_log_backend_basic",
+    }),
+    visibility = [":__subpackages__"],
+)
+
+exports_files(
+    ["runtime.ld.jinja"],
+    visibility = [":__subpackages__"],
+)

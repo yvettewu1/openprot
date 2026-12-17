@@ -99,6 +99,7 @@ rust_library(
         "@ast1060_pac",
         "@openprot//hal/blocking",
         "@openprot//util/sfdp",
+        "@openprot//util/spimonitor:commands",
         "@pigweed//pw_log/rust:pw_log",
         "@rust_crates//:bitflags",
         "@rust_crates//:cortex-m",
@@ -133,14 +134,7 @@ rust_test(
     ],
 )
 
-rust_test(
+test_suite(
     name = "spimonitor_commands_test",
-    srcs = ["spimonitor/commands.rs"],
-    crate_name = "spimonitor_commands_test",
-    edition = "2024",
-    tags = ["do_not_build"],
-    target_compatible_with = [
-        "@platforms//cpu:x86_64",
-        "@platforms//os:linux",
-    ],
+    tests = ["@openprot//util/spimonitor:commands_test"],
 )

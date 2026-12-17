@@ -200,3 +200,9 @@ pip.parse(
     requirements_lock = "//third_party/qemu:requirements.txt",
 )
 use_repo(pip, "openprot_python_deps")
+
+ast1080_cptra_ss_pac_ext = use_extension(
+    "//third_party:ast1080_cptra_ss_pac.bzl",
+    "ast1080_cptra_ss_pac_ext",
+)
+use_repo(ast1080_cptra_ss_pac_ext, "ast1080_cptra_ss_pac")

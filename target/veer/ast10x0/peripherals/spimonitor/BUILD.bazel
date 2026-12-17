@@ -1,0 +1,18 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "spimonitor",
+    srcs = ["lib.rs", "registers.rs"],
+    crate_name = "ast1080_spimonitor",
+    edition = "2024",
+    visibility = ["//target/veer:__subpackages__"],
+    deps = ["//util/spimonitor:commands"],
+)
+
+rust_test(
+    name = "spimonitor_test",
+    crate = ":spimonitor",
+)

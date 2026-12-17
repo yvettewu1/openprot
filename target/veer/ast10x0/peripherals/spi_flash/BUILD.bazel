@@ -1,0 +1,17 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+rust_library(
+    name = "spi_flash",
+    srcs = ["lib.rs", "registers.rs"],
+    crate_name = "ast1080_spi_flash",
+    edition = "2024",
+    target_compatible_with = select({
+        "//target/veer:ast1080": ["//target/veer:target_veer"],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//target/veer:__subpackages__"],
+    deps = ["@ast1080_cptra_ss_pac//:ast1080_cptra_ss_pac"],
+)

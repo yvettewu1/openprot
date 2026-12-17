@@ -1,0 +1,18 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "commands",
+    srcs = ["commands.rs"],
+    crate_name = "aspeed_spim_commands",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "commands_test",
+    crate = ":commands",
+    visibility = ["//visibility:public"],
+)

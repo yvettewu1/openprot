@@ -38,7 +38,13 @@ string_flag(
         "silicon",
         "fpga",
         "emulator",
+        "ast1080",
     ],
+)
+
+config_setting(
+    name = "ast1080",
+    flag_values = {":target_type": "ast1080"},
 )
 
 config_setting(
@@ -101,6 +107,7 @@ rust_library(
     name = "console",
     srcs = ["console.rs"],
     crate_features = select({
+        ":ast1080": ["ast1080"],
         ":emulator": ["emulator"],
         ":fpga": ["fpga"],
         ":silicon": ["silicon"],
@@ -109,6 +116,7 @@ rust_library(
     crate_name = "console_backend",
     edition = "2024",
     target_compatible_with = TARGET_COMPATIBLE_WITH,
+    visibility = ["//target/veer/ast10x0:__subpackages__"],
     deps = [
         "@pigweed//pw_kernel/arch/riscv:arch_riscv",
         "@pigweed//pw_kernel/kernel",
@@ -121,6 +129,7 @@ rust_library(
     name = "config",
     srcs = ["config.rs"],
     crate_features = select({
+        ":ast1080": ["ast1080"],
         ":emulator": ["emulator"],
         ":fpga": ["fpga"],
         ":silicon": ["silicon"],
@@ -131,6 +140,7 @@ rust_library(
     target_compatible_with = TARGET_COMPATIBLE_WITH,
     visibility = [":__subpackages__"],
     deps = [
+        ":ast1080_memory_map",
         "@pigweed//pw_kernel/config:kernel_config_interface",
         "@pigweed//pw_kernel/lib/memory_config",
         "@rust_caliptra_crates//:caliptra-mcu-config-emulator",
@@ -142,4 +152,12 @@ filegroup(
     name = "linker_script_template",
     srcs = ["target.ld.jinja"],
     visibility = [":__subpackages__"],
+)
+
+
+rust_library(
+    name = "ast1080_memory_map",
+    srcs = ["ast1080_memory_map.rs"],
+    edition = "2024",
+    deps = ["@rust_caliptra_crates//:caliptra-mcu-config"],
 )
