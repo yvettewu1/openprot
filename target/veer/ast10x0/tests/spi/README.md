@@ -10,6 +10,13 @@ The FMC probe reads each response with one 32-bit aperture load. It runs
 from SRAM, restores the controller's command and read
 control and CE0 write enable, and issues only the JEDEC ID command.
 
+Before each JEDEC probe, the MMIO test reads the first 128 bytes once using
+the configured memory-mapped read mode. The UART shows the read-control
+value and prints the data as four 32-bit hex words per line, with the
+SSMCU address at the start of each line. FMC uses the inherited boot
+configuration. SPI0 and SPI1 use the initialized decode windows and the
+selected AHBC aperture.
+
 ```sh
 bazel build --platforms=//target/veer/ast10x0 \
   //target/veer/ast10x0/tests/spi:spi_flash
@@ -23,7 +30,25 @@ the CM4 reset-hold readback in `SCU900` before touching SPI. Use the EVB's
 existing master-to-flash connections and keep other SPI initiators idle. A chip select without a connected flash can return an empty
 response. Setup failures report separately.
 
-## Scratch program test
+## Standalone SPI0 write test
+
+```sh
+bazel build --platforms=//target/veer/ast10x0 \
+  //target/veer/ast10x0/tests/spi:spi_write
+```
+
+Use `bazel-bin/target/veer/ast10x0/tests/spi/spi_write.bin` as the SSMCU
+runtime. With CM4 held in reset, it programs a different 128-byte payload
+at flash offset `0x00100000` on SPI0 CS0 and CS1. The randomly generated
+payloads are fixed in the image. Each chip select must return a stable JEDEC
+ID and valid SFDP geometry. The test verifies that the destination is in range
+and erased, then compares all 128 bytes on readback. The UART shows the write
+payload and the readback for each chip select as eight rows of four 32-bit
+little-endian hex words, with the flash offset at the start of each row. The
+test issues no erase commands and leaves the payloads in flash. A second boot
+skips programming bytes that already contain data.
+
+## Optional scratch program in the read test
 
 The default image prints `SPI write test disabled`. After the read test passes
 on the EVB, populate `SCRATCH` in [nor.rs](nor.rs) with the chosen controller,
@@ -90,5 +115,7 @@ Compare the lock state and register readback with those reference paths when
 determining which boot stage owns controller configuration.
 
 After initialization, the JEDEC probe sends opcode `0x9f` in user mode and
-reads three bytes through the selected chip's data port. Capture the register
-snapshots and the first failed readback when comparing again
+reads three bytes through the selected chip's data port. SPI1 reads the
+response with one 32-bit aperture load, while SPI0 uses byte reads. Capture the register
+snapshots and the first failed readback when comparing against the reference
+runtime on the same EVB boot bundle.

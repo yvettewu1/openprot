@@ -6,7 +6,9 @@
 mod board;
 mod nor;
 
-use ast1080_spi_flash::{Controller, ControllerStatus, Error, MASTER_CHIP_SELECT_COUNT, SpiFlash};
+use ast1080_spi_flash::{
+    Controller, ControllerStatus, Error, MASTER_CHIP_SELECT_COUNT, MappedReadSample, SpiFlash,
+};
 use target_common::{TargetInterface, declare_target};
 use {codegen as _, console_backend as _, entry as _};
 
@@ -16,7 +18,11 @@ const CM4_RESET_HOLD: u32 = 1 << 9;
 struct Target;
 
 impl TargetInterface for Target {
-    const NAME: &'static str = "AST1040/AST1080 SSMCU FMC and SPI flash test";
+    const NAME: &'static str = if cfg!(feature = "spi_write") {
+        "AST1040/AST1080 SSMCU SPI0 write test"
+    } else {
+        "AST1040/AST1080 SSMCU FMC and SPI flash test"
+    };
 
     fn console_init() {
         let mci_reset_reason = board::mci_reset_reason();
@@ -40,12 +46,18 @@ impl TargetInterface for Target {
                 core::hint::spin_loop();
             }
         }
-        if nor::SCRATCH.is_none() {
-            print(format_args!("SPI write test disabled\n"));
-        }
         // SAFETY: This standalone EVB image runs from SRAM and owns FMC,
         // the SPI masters, their pins, and the flash apertures.
         let mut flash = unsafe { SpiFlash::new() };
+        if cfg!(feature = "spi_write") {
+            run_spi_write(&mut flash);
+            halt();
+        }
+        if nor::SCRATCH.is_none() {
+            print(format_args!("SPI write test disabled\n"));
+        }
+        print(format_args!("FMC CE0 "));
+        report_mapped_reads(flash.sample_fmc_mapped_reads());
         probe_fmc(&mut flash);
         for controller in [Controller::Spi0, Controller::Spi1] {
             let bus = controller_index(controller);
@@ -109,7 +121,14 @@ impl TargetInterface for Target {
                 }
             }
 
+            if controller == Controller::Spi1 {
+                print(format_args!(
+                    "SPI1 JEDEC receive uses a 32-bit aperture read\n"
+                ));
+            }
             for cs in 0..MASTER_CHIP_SELECT_COUNT {
+                print(format_args!("SPI{bus} CS{cs} "));
+                report_mapped_reads(flash.sample_mapped_reads(controller, cs));
                 print(format_args!("SPI{bus} CS{cs} "));
                 match flash.read_jedec_id(controller, cs, board::delay_us) {
                     Ok(first) => report_repeat_read(&mut flash, controller, cs, first),
@@ -122,8 +141,51 @@ impl TargetInterface for Target {
         }
 
         print(format_args!("SPI controller smoke test finished\n"));
-        loop {
-            core::hint::spin_loop();
+        halt();
+    }
+}
+
+fn halt() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn run_spi_write(flash: &mut SpiFlash) {
+    if let Err(error) = flash.initialize(Controller::Spi0) {
+        print(format_args!("SPI0 init failed: "));
+        report_spi_error(error);
+        return;
+    }
+
+    let mut passed = 0;
+    for cs in 0..MASTER_CHIP_SELECT_COUNT {
+        print(format_args!("SPI0 CS{cs} program/readback test\n"));
+        passed += u8::from(nor::test_spi0_write(flash, cs));
+    }
+    print(format_args!(
+        "SPI0 program/readback passed on {passed}/{MASTER_CHIP_SELECT_COUNT} chip selects\n"
+    ));
+}
+
+fn report_mapped_reads(result: Result<MappedReadSample, Error>) {
+    match result {
+        Ok(sample) => {
+            print(format_args!(
+                "MMIO read {:#010x} control={:#010x} (128 bytes)\n",
+                sample.address, sample.control,
+            ));
+            for (line, words) in sample.words.chunks_exact(4).enumerate() {
+                let address = sample.address + line * 16;
+                print(format_args!(
+                    "  {address:#010x}: {:08x} {:08x} {:08x} {:08x}\n",
+                    words[0], words[1], words[2], words[3],
+                ));
+            }
+        }
+        Err(error) => {
+            print(format_args!("MMIO read failed: "));
+            report_spi_error(error);
         }
     }
 }
@@ -132,9 +194,9 @@ fn probe_fmc(flash: &mut SpiFlash) {
     print(format_args!("FMC CE0 "));
     match flash.read_fmc_jedec_id(board::delay_us) {
         Ok(first) => match flash.read_fmc_jedec_id(board::delay_us) {
-            Ok(second) if second == first => {
-                print(format_args!("JEDEC ID {first:02x?} (stable)\n"))
-            }
+            Ok(second) if second == first => print(format_args!(
+                "JEDEC ID {first:02x?} (stable, 32-bit aperture)\n"
+            )),
             Ok(second) => print(format_args!(
                 "JEDEC ID {first:02x?}, inconsistent repeat {second:02x?}\n"
             )),

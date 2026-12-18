@@ -35,6 +35,7 @@ pub enum Error {
     DecodeOutsideAperture(u32),
     OverlappingDecodeWindow(u32),
     ActiveUserMode,
+    NotMappedReadMode(u32),
     RegisterReadback {
         address: usize,
         mask: u32,
@@ -76,6 +77,15 @@ pub struct ControllerStatus {
     pub spi_write_locks: [u32; 4],
 }
 
+const MAPPED_SAMPLE_WORDS: usize = 32;
+
+/// The first 128 bytes from a configured flash aperture.
+pub struct MappedReadSample {
+    pub address: usize,
+    pub control: u32,
+    pub words: [u32; MAPPED_SAMPLE_WORDS],
+}
+
 /// SPI004 readbacks from a diagnostic write and restore.
 pub struct CeControlProbe {
     pub original: u32,
@@ -111,6 +121,20 @@ impl SpiFlash {
     /// Issue JEDEC Read ID on FMC CE0 using the inherited boot decode window.
     pub fn read_fmc_jedec_id(&mut self, delay_us: impl FnMut(u32)) -> Result<[u8; 3], Error> {
         registers::read_fmc_jedec_id(delay_us)
+    }
+
+    /// Sample the SPI flash aperture using the controller's configured read mode.
+    pub fn sample_mapped_reads(
+        &mut self,
+        controller: Controller,
+        chip_select: u8,
+    ) -> Result<MappedReadSample, Error> {
+        registers::sample_mapped_reads(controller, chip_select)
+    }
+
+    /// Sample the FMC CE0 aperture using the inherited boot read mode.
+    pub fn sample_fmc_mapped_reads(&mut self) -> Result<MappedReadSample, Error> {
+        registers::sample_fmc_mapped_reads()
     }
 
     /// Read NOR contents with opcode 0x03 and a three-byte address. The flash

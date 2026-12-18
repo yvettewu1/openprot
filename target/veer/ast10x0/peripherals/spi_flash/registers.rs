@@ -8,7 +8,8 @@ use ast1080_cptra_ss_pac as device;
 use core::marker::PhantomData;
 
 use crate::{
-    AddressMode, CeControlProbe, Controller, ControllerStatus, Error, MASTER_CHIP_SELECT_COUNT,
+    AddressMode, CeControlProbe, Controller, ControllerStatus, Error, MAPPED_SAMPLE_WORDS,
+    MASTER_CHIP_SELECT_COUNT, MappedReadSample,
 };
 
 // SSMCU CPU data window for SPI0/SPI1. Controller registers use the fixed PAC bases.
@@ -316,27 +317,13 @@ fn with_window<T>(
         return Err(Error::ControllerInReset(reset_status));
     }
 
-    let decode = read32(spi + DECODE_BASE + usize::from(cs) * 4);
-    let [start, end] = decode_bounds(decode);
-    if start >= end {
-        return Err(Error::DecodeWindowDisabled(decode));
-    }
-    if end > SPI_DATA_WINDOW_SIZE {
-        return Err(Error::DecodeOutsideAperture(decode));
-    }
-    if required_window > end - start {
-        return Err(Error::AddressOutOfRange);
-    }
-    let overlaps = (0..usize::from(controller.decode_window_count()))
-        .filter(|&other| other != usize::from(cs))
-        .any(|other| {
-            let [other_start, other_end] = decode_bounds(read32(spi + DECODE_BASE + other * 4));
-            other_start < other_end && start < other_end && other_start < end
-        });
-    if overlaps {
-        return Err(Error::OverlappingDecodeWindow(decode));
-    }
-
+    let start = decode_window_start(
+        spi,
+        cs,
+        controller.decode_window_count(),
+        SPI_DATA_WINDOW_SIZE,
+        required_window,
+    )?;
     let control_address = spi + 0x10 + usize::from(cs) * 4;
     let original_control = read32(control_address);
     if original_control & USER_MODE == USER_MODE && original_control & CS_STOP == 0 {
@@ -347,6 +334,37 @@ fn with_window<T>(
     with_aperture(controller, || {
         operation(spi, control_address, data_port, delay_us)
     })
+}
+
+fn decode_window_start(
+    spi: usize,
+    cs: u8,
+    decode_window_count: u8,
+    aperture_size: usize,
+    required_window: usize,
+) -> Result<usize, Error> {
+    let decode = read32(spi + DECODE_BASE + usize::from(cs) * 4);
+    let [start, end] = decode_bounds(decode);
+    if start >= end {
+        return Err(Error::DecodeWindowDisabled(decode));
+    }
+    if end > aperture_size {
+        return Err(Error::DecodeOutsideAperture(decode));
+    }
+    if required_window > end - start {
+        return Err(Error::AddressOutOfRange);
+    }
+    let overlaps = (0..usize::from(decode_window_count))
+        .filter(|&other| other != usize::from(cs))
+        .any(|other| {
+            let [other_start, other_end] = decode_bounds(read32(spi + DECODE_BASE + other * 4));
+            other_start < other_end && start < other_end && other_start < end
+        });
+    if overlaps {
+        return Err(Error::OverlappingDecodeWindow(decode));
+    }
+
+    Ok(start)
 }
 
 fn with_aperture<T>(
@@ -466,6 +484,10 @@ pub(crate) fn read_jedec_id(
         &mut delay_us,
         |spi, control_address, data_port, delay| {
             read_id_at(spi, control_address, data_port, delay, |data_port| {
+                if controller == Controller::Spi1 {
+                    return read_id_word(data_port);
+                }
+
                 let mut id = [0; 3];
                 for byte in &mut id {
                     // SAFETY: The selected aperture is an active SPI user-mode data port.
@@ -482,21 +504,7 @@ pub(crate) fn read_jedec_id(
 
 pub(crate) fn read_fmc_jedec_id(mut delay_us: impl FnMut(u32)) -> Result<[u8; 3], Error> {
     let fmc = device::Spi::ptr() as usize;
-    let decode = read32(fmc + DECODE_BASE);
-    let [start, end] = decode_bounds(decode);
-    if start >= end {
-        return Err(Error::DecodeWindowDisabled(decode));
-    }
-    if end > FMC_DATA_WINDOW_SIZE {
-        return Err(Error::DecodeOutsideAperture(decode));
-    }
-    let overlaps = (1..4).any(|cs| {
-        let [other_start, other_end] = decode_bounds(read32(fmc + DECODE_BASE + cs * 4));
-        other_start < other_end && start < other_end && other_start < end
-    });
-    if overlaps {
-        return Err(Error::OverlappingDecodeWindow(decode));
-    }
+    let start = decode_window_start(fmc, 0, 4, FMC_DATA_WINDOW_SIZE, 0)?;
     let control_address = fmc + 0x10;
     if read32(control_address) & (USER_MODE | CS_STOP) == USER_MODE {
         return Err(Error::ActiveUserMode);
@@ -513,15 +521,53 @@ pub(crate) fn read_fmc_jedec_id(mut delay_us: impl FnMut(u32)) -> Result<[u8; 3]
         control_address,
         SSMCU_FMC_DATA_WINDOW_BASE + start,
         &mut delay_us,
-        |data_port| {
-            // Aspeed's driver reads short responses with one 32-bit aperture load.
-            let [manufacturer, memory_type, capacity, _] = read32(data_port).to_le_bytes();
-            fence_io();
-            [manufacturer, memory_type, capacity]
-        },
+        read_id_word,
     );
     config.restore()?;
     result
+}
+
+const MAPPED_SAMPLE_SIZE: usize = MAPPED_SAMPLE_WORDS * size_of::<u32>();
+
+pub(crate) fn sample_mapped_reads(
+    controller: Controller,
+    cs: u8,
+) -> Result<MappedReadSample, Error> {
+    with_window(
+        controller,
+        cs,
+        MAPPED_SAMPLE_SIZE,
+        &mut |_| {},
+        |_, control_address, address, _| sample_aperture(control_address, address),
+    )
+}
+
+pub(crate) fn sample_fmc_mapped_reads() -> Result<MappedReadSample, Error> {
+    let fmc = device::Spi::ptr() as usize;
+    let start = decode_window_start(fmc, 0, 4, FMC_DATA_WINDOW_SIZE, MAPPED_SAMPLE_SIZE)?;
+    sample_aperture(fmc + 0x10, SSMCU_FMC_DATA_WINDOW_BASE + start)
+}
+
+fn sample_aperture(control_address: usize, address: usize) -> Result<MappedReadSample, Error> {
+    let control = read32(control_address);
+    // Mode 0 is AutoRead. Mode 1 is NormalRead.
+    if control & USER_MODE > NORMAL_READ {
+        return Err(Error::NotMappedReadMode(control));
+    }
+    let words = core::array::from_fn(|word| read32(address + word * size_of::<u32>()));
+    fence_io();
+    Ok(MappedReadSample {
+        address,
+        control,
+        words,
+    })
+}
+
+fn read_id_word(data_port: usize) -> [u8; 3] {
+    // Aspeed's driver reads short responses with one 32-bit aperture load.
+    let [manufacturer, memory_type, capacity, _] = read32(data_port).to_le_bytes();
+    fence_io();
+    [manufacturer, memory_type, capacity]
 }
 
 fn read_id_at(
@@ -611,4 +657,29 @@ impl SavedRegister {
         write32(
             self.address,
             (read32(self.address) & !mask) | (value & mask),
-        
+        );
+        let observed = read32(self.address);
+        if observed & mask == value & mask {
+            Ok(observed)
+        } else {
+            Err(Error::RegisterReadback {
+                address: self.address,
+                mask,
+                expected: value & mask,
+                observed,
+            })
+        }
+    }
+}
+
+impl Drop for SavedRegister {
+    fn drop(&mut self) {
+        if self.changed_mask != 0 {
+            let current = read32(self.address);
+            write32(
+                self.address,
+                (current & !self.changed_mask) | (self.original & self.changed_mask),
+            );
+        }
+    }
+}
