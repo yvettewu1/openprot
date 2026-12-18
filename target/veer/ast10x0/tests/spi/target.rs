@@ -4,6 +4,10 @@
 #![no_main]
 
 mod board;
+#[cfg(feature = "spi_dma_read")]
+mod critical_section;
+#[cfg(feature = "spi_dma_read")]
+mod dma;
 mod nor;
 
 use ast1080_spi_flash::{
@@ -20,6 +24,8 @@ struct Target;
 impl TargetInterface for Target {
     const NAME: &'static str = if cfg!(feature = "spi_write") {
         "AST1040/AST1080 SSMCU SPI0 write test"
+    } else if cfg!(feature = "spi_dma_read") {
+        "AST1040/AST1080 SSMCU SPI DMA read test"
     } else {
         "AST1040/AST1080 SSMCU FMC and SPI flash test"
     };
@@ -49,6 +55,11 @@ impl TargetInterface for Target {
         // SAFETY: This standalone EVB image runs from SRAM and owns FMC,
         // the SPI masters, their pins, and the flash apertures.
         let mut flash = unsafe { SpiFlash::new() };
+        #[cfg(feature = "spi_dma_read")]
+        if cfg!(feature = "spi_dma_read") {
+            dma::run(&mut flash);
+            halt();
+        }
         if cfg!(feature = "spi_write") {
             run_spi_write(&mut flash);
             halt();

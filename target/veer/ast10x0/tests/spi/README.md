@@ -48,6 +48,31 @@ little-endian hex words, with the flash offset at the start of each row. The
 test issues no erase commands and leaves the payloads in flash. A second boot
 skips programming bytes that already contain data.
 
+## Standalone SPI DMA read test
+
+```sh
+bazel build --platforms=//target/veer/ast10x0 \
+  //target/veer/ast10x0/tests/spi:spi_dma_read
+```
+
+Package `bazel-bin/target/veer/ast10x0/tests/spi/spi_dma_read.bin` as the
+SSMCU runtime. With CM4 held in reset, the test reads 128 bytes from each
+device and compares the SPI DMA destination against CPU aperture loads.
+Both dumps use four 32-bit little-endian hex words per row. The test does
+not program or erase NOR flash.
+
+| Device | Flash offset | SPI DMA source offset |
+| --- | --- | --- |
+| FMC CS0 | `0x00000000` | `0x00000000` with the standard boot decode |
+| SPI0 CS0 | `0x00100000` | `0x00100000` |
+| SPI0 CS1 | `0x00100000` | `0x01100000` |
+
+Following the [VeeR I3C memory setup](https://github.com/yvettewu1/openprot/blob/veer-i3c-main/target/veer/ast10x0/dma_memory.rs),
+the test reserves and qualifies 128 KiB of uncached HyperRAM at SSMCU
+address `0xc0100000`. The SPI DMA engine writes to its physical bus address
+`0xf0100000`. The runtime and stack remain in on-chip SRAM. The test
+leaves the HyperRAM mapping and cache bypass in effect when it halts.
+
 ## Optional scratch program in the read test
 
 The default image prints `SPI write test disabled`. After the read test passes

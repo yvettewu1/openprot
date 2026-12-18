@@ -48,6 +48,11 @@ pub enum Error {
     WriteEnableRejected(u8),
     ProgramTimeout,
     ProgramNotAccepted(u8),
+    InvalidDmaRange,
+    DmaBusy(u32),
+    DmaStaleCompletion(u32),
+    DmaTimeout(u32),
+    DmaStopFailed(u32),
 }
 
 /// NOR address format and its corresponding single-lane read/program opcodes.
@@ -55,6 +60,19 @@ pub enum Error {
 pub enum AddressMode {
     ThreeByte,
     FourByteOpcodes,
+}
+
+/// Flash routes exercised by the SSMCU DMA read test.
+#[derive(Clone, Copy)]
+pub enum DmaReadTarget {
+    FmcCe0,
+    Spi0(u8),
+}
+
+pub struct DmaReadReport {
+    pub cpu_address: usize,
+    pub flash_address: u32,
+    pub status: u32,
 }
 
 /// Raw AST1080 bring-up registers. SPI write-lock words are ordered by
@@ -135,6 +153,38 @@ impl SpiFlash {
     /// Sample the FMC CE0 aperture using the inherited boot read mode.
     pub fn sample_fmc_mapped_reads(&mut self) -> Result<MappedReadSample, Error> {
         registers::sample_fmc_mapped_reads()
+    }
+
+    /// Read the same flash range through the CPU aperture and the controller DMA.
+    /// Returns only after DMA has been stopped (except on `DmaStopFailed`).
+    ///
+    /// # Safety
+    ///
+    /// `destination` must be the physical bus address of exclusive, DMA-accessible
+    /// RAM for `size_of_val(reference)` bytes. It must not alias the reference
+    /// buffer. The caller is responsible for cache coherency and must keep the
+    /// buffer reserved if DMA cannot be stopped. The flash must support the
+    /// selected address mode and the requested range.
+    pub unsafe fn dma_read(
+        &mut self,
+        target: DmaReadTarget,
+        mode: AddressMode,
+        offset: usize,
+        destination: u32,
+        reference: &mut [u32],
+        delay_us: impl FnMut(u32),
+    ) -> Result<DmaReadReport, Error> {
+        let len = core::mem::size_of_val(reference);
+        if len == 0
+            || len > 1 << 25
+            || offset % 4 != 0
+            || destination % 4 != 0
+            || destination.checked_add((len - 1) as u32).is_none()
+        {
+            return Err(Error::InvalidDmaRange);
+        }
+        checked_end(offset, len, mode.address_limit())?;
+        registers::dma_read(target, mode, offset, destination, reference, delay_us)
     }
 
     /// Read NOR contents with opcode 0x03 and a three-byte address. The flash

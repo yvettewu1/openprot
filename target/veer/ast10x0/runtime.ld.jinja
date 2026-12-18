@@ -13,6 +13,7 @@ ENTRY(_start)
 MEMORY {
   RAM(rwx) : ORIGIN = {{ kernel.flash_start_address | hex }},
              LENGTH = {{ kernel.flash_size_bytes }}
+  SPI_DMA(rw) : ORIGIN = 0xc0100000, LENGTH = 128K
 }
 
 SECTIONS {
@@ -62,6 +63,11 @@ SECTIONS {
     _stack_start = .;
   } > RAM
   ASSERT(_stack_start - _stack_bottom >= 8K, "SSMCU startup stack has less than 8 KiB")
+
+  /* Only the SPI DMA test places storage here. Startup never zeros it. */
+  .spi_dma (NOLOAD) : ALIGN(64) {
+    KEEP(*(.spi_dma))
+  } > SPI_DMA
 
   /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note .note.*) }
 }

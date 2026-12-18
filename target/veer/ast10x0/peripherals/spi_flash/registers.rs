@@ -8,8 +8,8 @@ use ast1080_cptra_ss_pac as device;
 use core::marker::PhantomData;
 
 use crate::{
-    AddressMode, CeControlProbe, Controller, ControllerStatus, Error, MAPPED_SAMPLE_WORDS,
-    MASTER_CHIP_SELECT_COUNT, MappedReadSample,
+    AddressMode, CeControlProbe, Controller, ControllerStatus, DmaReadReport, DmaReadTarget, Error,
+    MAPPED_SAMPLE_WORDS, MASTER_CHIP_SELECT_COUNT, MappedReadSample,
 };
 
 // SSMCU CPU data window for SPI0/SPI1. Controller registers use the fixed PAC bases.
@@ -22,6 +22,15 @@ const SPI_SOC_RESET_PROTECT: usize = 0x1f4;
 const CS_DECODE_SIZE: usize = 0x0100_0000;
 const SPI_DATA_WINDOW_SIZE: usize = 4 * CS_DECODE_SIZE;
 const DECODE_BASE: usize = 0x30;
+const INTERRUPT_STATUS: usize = 0x08;
+const DMA_RAM_ADDRESS_HIGH: usize = 0x7c;
+const DMA_CONTROL: usize = 0x80;
+const DMA_FLASH_ADDRESS: usize = 0x84;
+const DMA_RAM_ADDRESS: usize = 0x88;
+const DMA_LENGTH: usize = 0x8c;
+const DMA_ENABLE: u32 = 1;
+const DMA_COMPLETE: u32 = 1 << 11;
+const DMA_WAIT_LIMIT_US: u32 = 100_000;
 const AHBC_SELECTOR: usize = 0x1000_008c;
 const MUX_MODE: usize = 0xd0;
 const SPI_MODE: usize = 0xd4;
@@ -283,22 +292,132 @@ pub(crate) fn with_read_window<T>(
         required_window,
         &mut delay_us,
         |spi, control_address, flash, _| {
-            let (opcode, timing, four_byte) = match operation {
-                ReadCommand::Data(AddressMode::ThreeByte) => (0x03, 0, false),
-                ReadCommand::Data(AddressMode::FourByteOpcodes) => (0x13, 0, true),
-                ReadCommand::Sfdp => (0x5a, SFDP_DUMMY_BYTE, false),
-            };
-            let mut address_mode = SavedRegister::new(spi + 0x04);
-            let mask = (1 << cs) | (1 << (cs + 4));
-            address_mode.update(mask, if four_byte { mask } else { 0 })?;
-            let mut command = SavedRegister::new(spi + 0x0c);
-            command.update(0xff, 0)?;
-            let mut control = SavedRegister::new(control_address);
-            // Zero encodes HCLK/16 for the clock divider.
-            control.update(u32::MAX, (opcode << 16) | timing | NORMAL_READ)?;
-            Ok(read(flash))
+            with_read_control(spi, cs, control_address, operation, || Ok(read(flash)))
         },
     )
+}
+
+fn with_read_control<T>(
+    spi: usize,
+    cs: u8,
+    control_address: usize,
+    operation: ReadCommand,
+    read: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let (opcode, timing, four_byte) = match operation {
+        ReadCommand::Data(AddressMode::ThreeByte) => (0x03, 0, false),
+        ReadCommand::Data(AddressMode::FourByteOpcodes) => (0x13, 0, true),
+        ReadCommand::Sfdp => (0x5a, SFDP_DUMMY_BYTE, false),
+    };
+    let mut address_mode = SavedRegister::new(spi + 0x04);
+    let mask = (1 << cs) | (1 << (cs + 4));
+    address_mode.update(mask, if four_byte { mask } else { 0 })?;
+    let mut command = SavedRegister::new(spi + 0x0c);
+    command.update(0xff, 0)?;
+    let mut control = SavedRegister::new(control_address);
+    // Zero encodes HCLK/16 for the clock divider.
+    control.update(u32::MAX, (opcode << 16) | timing | NORMAL_READ)?;
+    read()
+}
+
+pub(crate) fn dma_read(
+    target: DmaReadTarget,
+    mode: AddressMode,
+    offset: usize,
+    destination: u32,
+    reference: &mut [u32],
+    mut delay_us: impl FnMut(u32),
+) -> Result<DmaReadReport, Error> {
+    let (cs, aperture_base) = match target {
+        DmaReadTarget::FmcCe0 => (0, SSMCU_FMC_DATA_WINDOW_BASE),
+        DmaReadTarget::Spi0(cs) => (cs, SSMCU_SPI_DATA_WINDOW_BASE),
+    };
+    let len = core::mem::size_of_val(reference);
+    let mut transfer = |spi, control_address, flash, delay: &mut dyn FnMut(u32)| {
+        let control = read32(spi + DMA_CONTROL);
+        if control & DMA_ENABLE != 0 {
+            return Err(Error::DmaBusy(control));
+        }
+        let cpu_address = flash + offset;
+        // SPI084 takes the address relative to this controller's aperture,
+        // including the selected chip's decode offset.
+        let flash_address = (cpu_address - aperture_base) as u32;
+        with_read_control(spi, cs, control_address, ReadCommand::Data(mode), || {
+            for (index, word) in reference.iter_mut().enumerate() {
+                *word = read32(cpu_address + index * size_of::<u32>());
+            }
+            let status = transfer_dma(spi, flash_address, destination, len, delay)?;
+            Ok(DmaReadReport {
+                cpu_address,
+                flash_address,
+                status,
+            })
+        })
+    };
+
+    match target {
+        DmaReadTarget::FmcCe0 => {
+            let fmc = device::Spi::ptr() as usize;
+            let start = decode_window_start(fmc, 0, 4, FMC_DATA_WINDOW_SIZE, offset + len)?;
+            let control_address = fmc + 0x10;
+            if read32(control_address) & (USER_MODE | CS_STOP) == USER_MODE {
+                return Err(Error::ActiveUserMode);
+            }
+            transfer(fmc, control_address, aperture_base + start, &mut delay_us)
+        }
+        DmaReadTarget::Spi0(cs) => {
+            with_window(Controller::Spi0, cs, offset + len, &mut delay_us, transfer)
+        }
+    }
+}
+
+fn transfer_dma(
+    spi: usize,
+    flash: u32,
+    destination: u32,
+    len: usize,
+    delay_us: &mut dyn FnMut(u32),
+) -> Result<u32, Error> {
+    let control = spi + DMA_CONTROL;
+    write32(control, 0);
+    let status = read32(spi + INTERRUPT_STATUS);
+    if status & DMA_COMPLETE != 0 {
+        return Err(Error::DmaStaleCompletion(status));
+    }
+    let mut high = SavedRegister::new(spi + DMA_RAM_ADDRESS_HIGH);
+    let mut source = SavedRegister::new(spi + DMA_FLASH_ADDRESS);
+    let mut ram = SavedRegister::new(spi + DMA_RAM_ADDRESS);
+    let mut length = SavedRegister::new(spi + DMA_LENGTH);
+    high.update(0xff, 0)?;
+    source.update(u32::MAX, flash)?;
+    ram.update(u32::MAX, destination)?;
+    length.update((1 << 25) - 1, (len - 1) as u32)?;
+
+    // DMA_DIR_TX is clear for reads from flash to RAM.
+    write32(control, DMA_ENABLE);
+    let mut status = read32(spi + INTERRUPT_STATUS);
+    for _ in 0..DMA_WAIT_LIMIT_US {
+        if status & DMA_COMPLETE != 0 {
+            break;
+        }
+        delay_us(1);
+        status = read32(spi + INTERRUPT_STATUS);
+    }
+    write32(control, 0);
+    let stopped = read32(control);
+    if stopped & DMA_ENABLE != 0 {
+        // Leave the DMA addresses alone if the engine is still enabled.
+        high.keep();
+        source.keep();
+        ram.keep();
+        length.keep();
+        return Err(Error::DmaStopFailed(stopped));
+    }
+    if status & DMA_COMPLETE == 0 {
+        return Err(Error::DmaTimeout(status));
+    }
+    fence_io();
+    Ok(status)
 }
 
 fn with_window<T>(

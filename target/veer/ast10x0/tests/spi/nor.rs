@@ -263,6 +263,21 @@ fn print_spi0_words(cs: u8, label: &str, offset: usize, bytes: &[u8]) {
     }
 }
 
+#[cfg(feature = "spi_dma_read")]
+pub fn dma_read_mode(flash: &mut SpiFlash, cs: u8, end: usize) -> Option<AddressMode> {
+    match discover(flash, Controller::Spi0, cs) {
+        Ok(geometry) if end as u64 <= geometry.capacity => Some(geometry.mode),
+        Ok(_) => {
+            print(format_args!("  DMA read range exceeds flash capacity\n"));
+            None
+        }
+        Err(error) => {
+            report_error(error);
+            None
+        }
+    }
+}
+
 fn discover(flash: &mut SpiFlash, controller: Controller, cs: u8) -> Result<Geometry, TestError> {
     let mut header = [0; 8];
     flash.read_sfdp(controller, cs, 0, &mut header, board::delay_us)?;

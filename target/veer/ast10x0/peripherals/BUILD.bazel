@@ -1,0 +1,20 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//target/veer:defs.bzl", "TARGET_COMPATIBLE_WITH")
+
+rust_library(
+    name = "hyperram",
+    srcs = ["hyperram.rs", "hyperram/registers.rs"],
+    crate_root = "hyperram.rs",
+    aliases = {"@ast1080_cptra_ss_pac//:ast1080_cptra_ss_pac": "device"},
+    edition = "2024",
+    target_compatible_with = TARGET_COMPATIBLE_WITH,
+    visibility = ["//target/veer/ast10x0:__subpackages__"],
+    deps = [
+        "//third_party/caliptra:crate_tock-registers",
+        "@ast1080_cptra_ss_pac//:ast1080_cptra_ss_pac",
+        "@rust_crates//:critical-section",
+    ],
+)

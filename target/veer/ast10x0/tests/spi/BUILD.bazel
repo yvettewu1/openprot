@@ -23,6 +23,14 @@ system_image(
     userspace = False,
 )
 
+system_image(
+    name = "spi_dma_read",
+    kernel = ":dma_read_target",
+    platform = "//target/veer/ast10x0",
+    tags = ["hardware", "kernel", "manual"],
+    userspace = False,
+)
+
 target_codegen(
     name = "codegen",
     arch = "@pigweed//pw_kernel/arch/riscv:arch_riscv",
@@ -80,4 +88,19 @@ rust_binary(
     tags = ["hardware", "kernel", "manual"],
     target_compatible_with = _TARGET_COMPATIBILITY,
     deps = _TARGET_DEPS,
+)
+
+rust_binary(
+    name = "dma_read_target",
+    srcs = _TARGET_SRCS + ["critical_section.rs", "dma.rs"],
+    aliases = {"@pigweed//pw_kernel/subsys/console": "pw_console"},
+    crate_features = ["spi_dma_read"],
+    crate_root = "target.rs",
+    edition = "2024",
+    tags = ["hardware", "kernel", "manual"],
+    target_compatible_with = _TARGET_COMPATIBILITY,
+    deps = _TARGET_DEPS + [
+        "//target/veer/ast10x0/peripherals:hyperram",
+        "@rust_crates//:critical-section",
+    ],
 )
